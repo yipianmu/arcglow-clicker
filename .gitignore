@@ -1,5 +1,8 @@
 /dist/
 /bin/
 /obj/
+/package/
+/qa/verify-*/
+/qa/portable-*/
 *.user
 *.clicker.json

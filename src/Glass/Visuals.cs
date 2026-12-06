@@ -87,10 +87,13 @@ namespace GlassClicker
             RefreshColors();
         }
 
-        public void SetColors(Color[] next)
+        public void SetColors(IList<Color> next)
         {
-            if (colors.SequenceEqual(next)) return;
-            colors = next;
+            var equal = colors.Length == next.Count;
+            for (var i = 0; equal && i < colors.Length; i++) equal = colors[i] == next[i];
+            if (equal) return;
+            colors = new Color[next.Count];
+            next.CopyTo(colors, 0);
             if (lit) RefreshColors();
         }
 
@@ -105,23 +108,17 @@ namespace GlassClicker
 
         private void RefreshColors()
         {
-            brush.GradientStops.Clear();
+            var stops = brush.GradientStops;
             var neutral = ((SolidColorBrush)Glass.MutedLine).Color;
-            if (!lit || colors.Length == 0 || strength == 0)
+            var hasColor = lit && colors.Length != 0 && strength != 0;
+            var needed = hasColor ? Math.Max(2, colors.Length) : 2;
+            while (stops.Count > needed) stops.RemoveAt(stops.Count - 1);
+            while (stops.Count < needed) stops.Add(new GradientStop());
+            for (var index = 0; index < needed; index++)
             {
-                brush.GradientStops.Add(new GradientStop(neutral, 0));
-                brush.GradientStops.Add(new GradientStop(neutral, 1));
-                return;
+                stops[index].Color = hasColor ? Glass.Mix(neutral, colors[Math.Min(index, colors.Length - 1)], strength) : neutral;
+                stops[index].Offset = (double)index / (needed - 1);
             }
-            if (colors.Length == 1)
-            {
-                var color = Glass.Mix(neutral, colors[0], strength);
-                brush.GradientStops.Add(new GradientStop(color, 0));
-                brush.GradientStops.Add(new GradientStop(color, 1));
-                return;
-            }
-            for (var i = 0; i < colors.Length; i++)
-                brush.GradientStops.Add(new GradientStop(Glass.Mix(neutral, colors[i], strength), (double)i / (colors.Length - 1)));
         }
     }
 
@@ -206,6 +203,193 @@ namespace GlassClicker
         {
             return new Border { Background = White, CornerRadius = new CornerRadius(radius), Padding = padding,
                 BorderBrush = MutedLine, BorderThickness = new Thickness(1), Margin = new Thickness(2) };
+        }
+
+        public static Grid EqualButtons(double height, double gap, params System.Windows.Controls.Primitives.ButtonBase[] buttons)
+        {
+            var row = new Grid();
+            foreach (var button in buttons)
+            {
+                if (row.ColumnDefinitions.Count > 0)
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(gap) });
+                Grid.SetColumn(button, row.ColumnDefinitions.Count);
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                button.Height = height;
+                button.Margin = new Thickness(0);
+                button.Padding = new Thickness(6, 0, 6, 0);
+                button.BorderThickness = new Thickness(1);
+                row.Children.Add(button);
+            }
+            return row;
+        }
+
+        public static Border DialogField(TextBox field, Thickness padding)
+        {
+            field.BorderThickness = new Thickness(0);
+            field.Background = Brushes.Transparent;
+            field.Padding = padding;
+            field.Foreground = Ink;
+            var frame = Tile("#F8FAFD", 10, new Thickness(0));
+            frame.BorderBrush = MutedLine;
+            frame.BorderThickness = new Thickness(1);
+            frame.Child = field;
+            field.IsKeyboardFocusWithinChanged += (sender, args) =>
+                frame.BorderBrush = field.IsKeyboardFocusWithin ? Fill("#8FA8CC") : MutedLine;
+            return frame;
+        }
+
+        public static Border DialogStatus(TextBlock label, double height)
+        {
+            label.TextAlignment = TextAlignment.Center;
+            label.VerticalAlignment = VerticalAlignment.Center;
+            return new Border { Child = label, MinHeight = height };
+        }
+
+        public static Border DialogNumberField(TextBox input, string unit)
+        {
+            var field = DialogField(input, new Thickness(7, 0, 7, 0));
+            field.Child = null;
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(23) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(23) });
+            On(row, input, 0, 1);
+            var label = Text(unit, 12, Muted);
+            label.HorizontalAlignment = HorizontalAlignment.Center;
+            On(row, label, 0, 2);
+            field.Child = row;
+            field.Height = 42;
+            return field;
+        }
+
+        private static readonly Style VerticalScrollBar = (Style)XamlReader.Parse(
+            @"<Style TargetType='ScrollBar' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+                <Style.Resources>
+                  <ControlTemplate x:Key='ScrollPageButton' TargetType='RepeatButton'>
+                    <Border Background='Transparent'/>
+                  </ControlTemplate>
+                </Style.Resources>
+                <Setter Property='Width' Value='11'/>
+                <Setter Property='Template'>
+                  <Setter.Value>
+                    <ControlTemplate TargetType='ScrollBar'>
+                      <Grid Background='Transparent' Margin='1,3,0,3'>
+                        <Border Width='4' Background='#F1F3F6' CornerRadius='2'/>
+                        <Track x:Name='PART_Track' Orientation='Vertical' IsDirectionReversed='True'
+                              Minimum='{TemplateBinding Minimum}' Maximum='{TemplateBinding Maximum}'
+                              ViewportSize='{TemplateBinding ViewportSize}'
+                              Value='{Binding Value, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}'>
+                          <Track.DecreaseRepeatButton>
+                            <RepeatButton Command='ScrollBar.PageUpCommand' Focusable='False'
+                              Template='{StaticResource ScrollPageButton}'/>
+                          </Track.DecreaseRepeatButton>
+                          <Track.IncreaseRepeatButton>
+                            <RepeatButton Command='ScrollBar.PageDownCommand' Focusable='False'
+                              Template='{StaticResource ScrollPageButton}'/>
+                          </Track.IncreaseRepeatButton>
+                          <Track.Thumb>
+                            <Thumb Focusable='False'>
+                              <Thumb.Template>
+                                <ControlTemplate TargetType='Thumb'>
+                                  <Grid Background='Transparent'>
+                                    <Border x:Name='Grip' Width='5' CornerRadius='3' Background='#C0CBDA'/>
+                                  </Grid>
+                                  <ControlTemplate.Triggers>
+                                    <Trigger Property='IsMouseOver' Value='True'>
+                                      <Setter TargetName='Grip' Property='Background' Value='#9DACBF'/>
+                                    </Trigger>
+                                    <Trigger Property='IsDragging' Value='True'>
+                                      <Setter TargetName='Grip' Property='Background' Value='#879DB8'/>
+                                    </Trigger>
+                                  </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                              </Thumb.Template>
+                            </Thumb>
+                          </Track.Thumb>
+                        </Track>
+                      </Grid>
+                    </ControlTemplate>
+                  </Setter.Value>
+                </Setter>
+              </Style>");
+
+        public static void StyleVerticalScrollBars(FrameworkElement viewport)
+        {
+            viewport.Resources[typeof(System.Windows.Controls.Primitives.ScrollBar)] = VerticalScrollBar;
+        }
+
+        public static ScrollViewer FindScrollViewer(DependencyObject host)
+        {
+            if (host == null) return null;
+            for (var index = 0; index < VisualTreeHelper.GetChildrenCount(host); index++)
+            {
+                var child = VisualTreeHelper.GetChild(host, index);
+                var scroll = child as ScrollViewer ?? FindScrollViewer(child);
+                if (scroll != null) return scroll;
+            }
+            return null;
+        }
+
+        private static Style dialogListItemStyle;
+
+        public static Border DialogList(ListBox list)
+        {
+            if (dialogListItemStyle == null)
+                dialogListItemStyle = (Style)XamlReader.Parse(@"<Style TargetType='ListBoxItem' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+ <Setter Property='HorizontalContentAlignment' Value='Stretch'/>
+ <Setter Property='VerticalContentAlignment' Value='Center'/>
+ <Setter Property='Foreground' Value='#253145'/>
+ <Setter Property='FocusVisualStyle' Value='{x:Null}'/>
+ <Setter Property='Template'><Setter.Value><ControlTemplate TargetType='ListBoxItem'>
+  <Border x:Name='ItemFace' Margin='0,1,0,1' Padding='8,0' MinHeight='30'
+          CornerRadius='10' BorderThickness='1' BorderBrush='Transparent' Background='Transparent'>
+   <ContentPresenter VerticalAlignment='Center' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}'/>
+  </Border>
+  <ControlTemplate.Triggers>
+   <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='ItemFace' Property='Background' Value='#EDF2F8'/></Trigger>
+   <Trigger Property='IsSelected' Value='True'><Setter TargetName='ItemFace' Property='Background' Value='#E4EDF9'/></Trigger>
+   <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='ItemFace' Property='BorderBrush' Value='#8FA8CC'/></Trigger>
+  </ControlTemplate.Triggers>
+ </ControlTemplate></Setter.Value></Setter></Style>");
+            list.Background = Brushes.Transparent;
+            list.BorderThickness = new Thickness(0);
+            list.Padding = new Thickness(4);
+            list.ItemContainerStyle = dialogListItemStyle;
+            ScrollViewer.SetHorizontalScrollBarVisibility(list, ScrollBarVisibility.Disabled);
+            ScrollViewer.SetVerticalScrollBarVisibility(list, ScrollBarVisibility.Auto);
+            StyleVerticalScrollBars(list);
+            var frame = Tile("#F8FAFD", 10, new Thickness(0));
+            frame.BorderBrush = MutedLine;
+            frame.BorderThickness = new Thickness(1);
+            frame.Child = list;
+            return frame;
+        }
+
+        private static ControlTemplate dialogToggleTemplate;
+        public static CheckBox DialogToggle(string caption, bool selected)
+        {
+            if (dialogToggleTemplate == null)
+                dialogToggleTemplate = (ControlTemplate)XamlReader.Parse(@"
+<ControlTemplate TargetType='CheckBox' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+ <Border x:Name='ToggleBody' CornerRadius='10' Background='{TemplateBinding Background}' BorderBrush='Transparent' BorderThickness='1' Padding='{TemplateBinding Padding}'>
+  <StackPanel Orientation='Horizontal' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}' VerticalAlignment='Center'>
+   <Path x:Name='Tick' Data='M1,4 L4,7 L10,1' Width='12' Height='8' Margin='0,0,6,0' Stroke='#38649C' StrokeThickness='1.5' Visibility='Collapsed'/>
+   <ContentPresenter VerticalAlignment='Center'/>
+  </StackPanel>
+ </Border>
+ <ControlTemplate.Triggers>
+  <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='ToggleBody' Property='Opacity' Value='0.86'/></Trigger>
+  <Trigger Property='IsPressed' Value='True'><Setter TargetName='ToggleBody' Property='Opacity' Value='0.72'/></Trigger>
+  <Trigger Property='HorizontalContentAlignment' Value='Left'><Setter TargetName='Tick' Property='Visibility' Value='Hidden'/></Trigger>
+  <Trigger Property='IsChecked' Value='True'><Setter TargetName='ToggleBody' Property='Background' Value='#E1EBF9'/><Setter TargetName='ToggleBody' Property='BorderBrush' Value='#A2BBDD'/><Setter TargetName='Tick' Property='Visibility' Value='Visible'/></Trigger>
+  <Trigger Property='IsKeyboardFocused' Value='True'><Setter TargetName='ToggleBody' Property='BorderBrush' Value='#7296C8'/></Trigger>
+  <Trigger Property='IsEnabled' Value='False'><Setter TargetName='ToggleBody' Property='Opacity' Value='0.54'/></Trigger>
+ </ControlTemplate.Triggers>
+</ControlTemplate>");
+            return new CheckBox { Content = caption, FocusVisualStyle = null, Template = dialogToggleTemplate,
+                FontFamily = Font, FontSize = 12, FontWeight = FontWeights.SemiBold, Background = Surface,
+                Foreground = Ink, Cursor = Cursors.Hand, IsChecked = selected, HorizontalContentAlignment = HorizontalAlignment.Center };
         }
 
         private static ControlTemplate buttonTemplate;
@@ -472,7 +656,17 @@ namespace GlassClicker
         private ScreenPoint ClampPosition(ScreenPoint point)
         {
             var scale = Scale;
-            return Glass.Clamp(point, (int)Math.Round(Width * scale), (int)Math.Round(Height * scale));
+            var height = SizeToContent == SizeToContent.Height && ActualHeight > 0 ? ActualHeight : Height;
+            return Glass.Clamp(point, (int)Math.Round(Math.Min(Width, MaxWidth) * scale),
+                (int)Math.Round(Math.Min(height, MaxHeight) * scale));
+        }
+
+        internal bool KeepOnScreen()
+        {
+            var current = Position;
+            var corrected = ClampPosition(current);
+            if (current.X == corrected.X && current.Y == corrected.Y) return false;
+            return Windows.SetWindowPos(Hwnd, IntPtr.Zero, corrected.X, corrected.Y, 0, 0, Windows.KeepOrder | 1);
         }
 
         protected void MoveWhileDragging(ScreenPoint point, ref ScreenPoint previous)
@@ -729,7 +923,7 @@ namespace GlassClicker
             if (badge != null)
             {
                 badge.Display(action, count, PhaseInk(phase));
-                Glass.Hint(badge, detail == null ? action + count : action + " · " + detail);
+                badge.Describe(action, detail ?? count, detail != null);
             }
             if (target.Text != window) { target.Text = window; Glass.Hint(caption, window); }
         }
@@ -752,7 +946,7 @@ namespace GlassClicker
             item.Display(action, count, PhaseInk(phase));
             item.Select(selected);
             item.SetOutputLight(outputStrength, Palette.Get(processColors[index]).Rim);
-            Glass.Hint(item, action + " · " + (detail ?? window));
+            item.Describe(action, detail ?? window, true);
         }
 
         private static Brush PhaseInk(RunPhase phase)
@@ -776,6 +970,8 @@ namespace GlassClicker
         private readonly Dictionary<string, FormattedText> glyphCache = new Dictionary<string, FormattedText>();
         private double pixelsPerDip;
         private string action = "", count = "";
+        private string hintAction, hintDetail;
+        private bool hintSeparator;
         private Brush ink = Glass.Ink;
         private bool selected;
         public Action Clicked;
@@ -838,6 +1034,15 @@ namespace GlassClicker
             }
             System.Windows.Automation.AutomationProperties.SetName(this, action + (count.Length == 0 ? "" : "，" + count));
             InvalidateVisual();
+        }
+
+        internal void Describe(string action, string detail, bool separator)
+        {
+            if (hintAction == action && hintDetail == detail && hintSeparator == separator) return;
+            hintAction = action;
+            hintDetail = detail;
+            hintSeparator = separator;
+            Glass.Hint(this, separator ? action + " · " + detail : action + detail);
         }
 
         private static Pen RoundedPen(Brush brush, double width)

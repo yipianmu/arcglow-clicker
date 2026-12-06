@@ -20,16 +20,18 @@ namespace GlassClicker
 
         private readonly IntPtr target;
         private readonly Edge[] edges = new Edge[4];
+        private readonly Int32Rect[] parts = new Int32Rect[4];
         private List<Segment> segments;
         private Windows.Rectangle last;
         private IntPtr lastAbove;
         private uint lastDpi;
-        private int colorStamp, radiusPreference, lastStrength;
+        private ulong colorStamp;
+        private int radiusPreference, lastStrength;
         private bool shown;
 
         public WindowOutline(IntPtr target) { this.target = target; }
 
-        public void Layout(int[] colors, int strength)
+        public void Layout(IList<int> colors, int strength)
         {
             Windows.Rectangle bounds;
             if (!Windows.Frame(target, out bounds)) { Hide(); return; }
@@ -37,14 +39,19 @@ namespace GlassClicker
             var rim = Math.Max(9, (int)Math.Round(dpi / 96.0 * 12));
             var width = bounds.Width + 2 * rim;
             var height = bounds.Height + 2 * rim;
-            var safe = Math.Min(rim * 2 + 1, Math.Min(width, height) / 2);
-            var stamp = colors.Length;
-            foreach (var color in colors) stamp = unchecked(stamp * 31 + color);
+            ulong stamp = 0;
+            for (var index = 0; index < colors.Count; index++) stamp = (stamp << 4) | (uint)(colors[index] + 1);
             var corner = Windows.IsZoomed(target) ? 1 : Windows.CornerPreference(target);
             var rebuild = segments == null || last.Width != bounds.Width || last.Height != bounds.Height ||
                 dpi != lastDpi || stamp != colorStamp || corner != radiusPreference || strength != lastStrength;
             if (rebuild)
             {
+                var safe = Math.Min(rim * 2 + 1, Math.Min(width, height) / 2);
+                var sideHeight = Math.Max(1, height - safe * 2);
+                parts[0] = new Int32Rect(0, 0, width, safe);
+                parts[1] = new Int32Rect(0, height - safe, width, safe);
+                parts[2] = new Int32Rect(0, safe, safe, sideHeight);
+                parts[3] = new Int32Rect(width - safe, safe, safe, sideHeight);
                 segments = MakeSegments(colors, rim, width, height, corner, dpi / 96.0, strength / 100.0);
                 colorStamp = stamp;
                 radiusPreference = corner;
@@ -66,14 +73,6 @@ namespace GlassClicker
             {
                 var x = bounds.Left - rim;
                 var y = bounds.Top - rim;
-                var sideHeight = Math.Max(1, height - safe * 2);
-                var parts = new[]
-                {
-                    new Int32Rect(0, 0, width, safe),
-                    new Int32Rect(0, height - safe, width, safe),
-                    new Int32Rect(0, safe, safe, sideHeight),
-                    new Int32Rect(width - safe, safe, safe, sideHeight)
-                };
                 if (rebuild)
                 {
                     for (var i = 0; i < parts.Length; i++)
@@ -116,7 +115,7 @@ namespace GlassClicker
             foreach (var edge in edges) if (edge != null) edge.Dispose();
         }
 
-        private static List<Segment> MakeSegments(int[] colors, int rim, int width, int height, int corner, double scale, double strength)
+        private static List<Segment> MakeSegments(IList<int> colors, int rim, int width, int height, int corner, double scale, double strength)
         {
             var left = rim + 1.8 * scale;
             var top = left;
@@ -149,7 +148,7 @@ namespace GlassClicker
                 var geometry = new StreamGeometry();
                 using (var writer = geometry.Open())
                 {
-                    writer.BeginFigure(first, false, colors.Length == 1);
+                    writer.BeginFigure(first, false, colors.Count == 1);
                     for (var j = 1; j < points.Count; j++) if (lengths[j] > from && lengths[j] < to) writer.LineTo(points[j], true, false);
                     writer.LineTo(last, true, false);
                 }
@@ -192,6 +191,10 @@ namespace GlassClicker
 
         private sealed class Edge : Forms.NativeWindow, IDisposable
         {
+            private static readonly uint HeaderSize = (uint)Marshal.SizeOf(typeof(BitmapHeader));
+            private readonly DrawingVisual visual = new DrawingVisual();
+            private IntPtr dc, surface, originalBitmap, bits;
+            private int width, height;
             public IntPtr Hwnd { get { return Handle; } }
             public Edge()
             {
@@ -201,7 +204,8 @@ namespace GlassClicker
 
             public bool Present(List<Segment> segments, Int32Rect part, ScreenPoint destination)
             {
-                var visual = new DrawingVisual();
+                var sizeInBytes = (long)part.Width * part.Height * sizeof(int);
+                if (sizeInBytes <= 0 || sizeInBytes > Int32.MaxValue || !UseBitmap(part.Width, part.Height)) return false;
                 using (var drawing = visual.RenderOpen())
                 {
                     drawing.PushTransform(new TranslateTransform(-part.X, -part.Y));
@@ -211,43 +215,50 @@ namespace GlassClicker
                 }
                 var bitmap = new RenderTargetBitmap(part.Width, part.Height, 96, 96, PixelFormats.Pbgra32);
                 bitmap.Render(visual);
-                var pixels = new int[part.Width * part.Height];
-                bitmap.CopyPixels(pixels, part.Width * sizeof(int), 0);
-                return PresentLayer(pixels, part.Width, part.Height, destination);
+                bitmap.CopyPixels(new Int32Rect(0, 0, width, height), bits, (int)sizeInBytes, width * sizeof(int));
+                var source = new ScreenPoint(0, 0);
+                var size = new ScreenPoint(width, height);
+                var blend = new Blend { Opacity = 255, Alpha = 1 };
+                return UpdateLayeredWindow(Hwnd, IntPtr.Zero, ref destination, ref size, dc, ref source, 0, ref blend, 2);
             }
 
-            private bool PresentLayer(int[] pixels, int width, int height, ScreenPoint destination)
+            private bool UseBitmap(int nextWidth, int nextHeight)
             {
-                var dc = CreateCompatibleDC(IntPtr.Zero);
+                if (surface != IntPtr.Zero && width == nextWidth && height == nextHeight) return true;
+                if (dc == IntPtr.Zero) dc = CreateCompatibleDC(IntPtr.Zero);
                 if (dc == IntPtr.Zero) return false;
-                try
-                {
-                    var header = new BitmapHeader { Size = (uint)Marshal.SizeOf(typeof(BitmapHeader)), Width = width,
-                        Height = -height, Planes = 1, Bits = 32 };
-                    IntPtr bits;
-                    var bitmap = CreateDIBSection(dc, ref header, 0, out bits, IntPtr.Zero, 0);
-                    if (bitmap == IntPtr.Zero) return false;
-                    try
-                    {
-                        var previous = SelectObject(dc, bitmap);
-                        if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return false;
-                        try
-                        {
-                            Marshal.Copy(pixels, 0, bits, pixels.Length);
-                            var source = new ScreenPoint(0, 0);
-                            var size = new ScreenPoint(width, height);
-                            var blend = new Blend { Opacity = 255, Alpha = 1 };
-                            return UpdateLayeredWindow(Hwnd, IntPtr.Zero, ref destination, ref size, dc, ref source, 0, ref blend, 2);
-                        }
-                        finally { SelectObject(dc, previous); }
-                    }
-                    finally { DeleteObject(bitmap); }
-                }
-                finally { DeleteDC(dc); }
+                var header = new BitmapHeader { Size = HeaderSize, Width = nextWidth, Height = -nextHeight, Planes = 1, Bits = 32 };
+                IntPtr nextBits;
+                var next = CreateDIBSection(dc, ref header, 0, out nextBits, IntPtr.Zero, 0);
+                if (next == IntPtr.Zero) return false;
+                var previous = nextBits == IntPtr.Zero ? IntPtr.Zero : SelectObject(dc, next);
+                if (previous == IntPtr.Zero || previous == new IntPtr(-1)) { DeleteObject(next); return false; }
+                if (surface == IntPtr.Zero) originalBitmap = previous;
+                else DeleteObject(surface);
+                bits = nextBits;
+                surface = next;
+                width = nextWidth;
+                height = nextHeight;
+                return true;
             }
 
             public void Hide() { ShowWindow(Hwnd, 0); }
-            public void Dispose() { if (Hwnd != IntPtr.Zero) DestroyHandle(); }
+            public void Dispose()
+            {
+                if (dc != IntPtr.Zero)
+                {
+                    if (surface != IntPtr.Zero)
+                    {
+                        SelectObject(dc, originalBitmap);
+                        DeleteObject(surface);
+                        surface = IntPtr.Zero;
+                        bits = IntPtr.Zero;
+                    }
+                    DeleteDC(dc);
+                    dc = IntPtr.Zero;
+                }
+                if (Hwnd != IntPtr.Zero) DestroyHandle();
+            }
 
             [StructLayout(LayoutKind.Sequential)]
             private struct BitmapHeader

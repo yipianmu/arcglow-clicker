@@ -39,14 +39,24 @@ internal static class NativeInput
         return GetAsyncKeyState(virtualKey) < 0;
     }
 
-    private static bool ModifiersHeld()
+    internal static bool ModifiersHeld()
     {
         return IsHeld(0x10) || IsHeld(0x11) || IsHeld(0x12) || IsHeld(0x5B) || IsHeld(0x5C);
     }
 
     internal static uint ScanCode(int virtualKey, uint thread)
     {
-        return MapVirtualKeyEx((uint)virtualKey, 4, GetKeyboardLayout(thread)); // MAPVK_VK_TO_VSC_EX
+        return ScanCode(virtualKey, KeyboardLayout(thread));
+    }
+
+    internal static IntPtr KeyboardLayout(uint thread)
+    {
+        return GetKeyboardLayout(thread);
+    }
+
+    internal static uint ScanCode(int virtualKey, IntPtr layout)
+    {
+        return MapVirtualKeyEx((uint)virtualKey, 4, layout); // MAPVK_VK_TO_VSC_EX
     }
 
     internal static bool IsExtended(uint scan)

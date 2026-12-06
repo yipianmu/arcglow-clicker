@@ -9,7 +9,7 @@ using System.Windows.Threading;
 
 namespace GlassClicker
 {
-    // Only installed while the user is editing a specific control in a non-activating window.
+    // Only installed after the user interacts with a specific region in a non-activating window.
     internal sealed class OverlayInput : IDisposable
     {
         private static OverlayInput current;
@@ -27,7 +27,7 @@ namespace GlassClicker
         private IntPtr hook;
 
         private OverlayInput(GlassWindow owner, FrameworkElement region, Func<int, ModifierKeys, bool> accepts,
-            Action<int, ModifierKeys> pressed, Action<bool> ended, Action<int> released)
+            Action<int, ModifierKeys> pressed, Action<bool> ended, Action<int> released, bool watchForeground)
         {
             this.owner = owner; this.region = region; this.accepts = accepts; this.pressed = pressed; this.ended = ended;
             this.released = released;
@@ -36,17 +36,23 @@ namespace GlassClicker
             hook = SetWindowsHookEx(13, callback, GetModuleHandle(null), 0);
             if (hook == IntPtr.Zero) return;
             mouse = new MousePressWatch(owner.Dispatcher, OutsidePress);
-            focusWatch = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(100) };
-            focusWatch.Tick += (sender, args) => { if (!owner.IsVisible || Windows.GetForegroundWindow() != foreground) Finish(true); };
-            focusWatch.Start();
+            if (watchForeground)
+            {
+                focusWatch = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(100) };
+                focusWatch.Tick += (sender, args) =>
+                {
+                    if (!owner.IsVisible || Windows.GetForegroundWindow() != foreground) Finish(true);
+                };
+                focusWatch.Start();
+            }
             owner.Closed += OwnerClosed;
         }
 
         public static bool Begin(GlassWindow owner, FrameworkElement region, Func<int, ModifierKeys, bool> accepts,
-            Action<int, ModifierKeys> pressed, Action<bool> ended, Action<int> released = null)
+            Action<int, ModifierKeys> pressed, Action<bool> ended, Action<int> released = null, bool watchForeground = true)
         {
             if (current != null) current.Finish(true);
-            var capture = new OverlayInput(owner, region, accepts, pressed, ended, released);
+            var capture = new OverlayInput(owner, region, accepts, pressed, ended, released, watchForeground);
             if (capture.hook == IntPtr.Zero) return false;
             current = capture;
             return true;
@@ -91,32 +97,38 @@ namespace GlassClicker
         private IntPtr OnKey(int code, IntPtr message, IntPtr data)
         {
             var kind = message.ToInt32();
-            if (code >= 0 && (Marshal.ReadInt32(data, 8) & 0x10) == 0 && Windows.GetForegroundWindow() == foreground)
+            if (code >= 0 && (Marshal.ReadInt32(data, 8) & 0x12) == 0 && Windows.GetForegroundWindow() == foreground &&
+                RouteKey(kind, Marshal.ReadInt32(data), kind == 0x0100 || kind == 0x0104 ? Modifiers() : ModifierKeys.None))
+                return new IntPtr(1);
+            return CallNextHookEx(hook, code, message, data);
+        }
+
+        internal bool RouteKey(int kind, int key, ModifierKeys mods)
+        {
+            if (kind == 0x0101 || kind == 0x0105)
             {
-                var key = Marshal.ReadInt32(data);
-                if ((kind == 0x0101 || kind == 0x0105) && handled.Remove(key))
+                if (!handled.Remove(key)) return false;
+                if (released != null)
                 {
                     owner.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
                     {
-                        if (current == this && released != null) released(key);
+                        if (current == this && owner.IsVisible && Windows.GetForegroundWindow() == foreground) released(key);
                     }));
-                    return new IntPtr(1);
                 }
-                if (kind == 0x0100 || kind == 0x0104)
-                {
-                    var mods = Modifiers();
-                    if (accepts(key, mods))
-                    {
-                        if (handled.Add(key) || released == null)
-                            owner.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
-                            {
-                                if (current == this && owner.IsVisible && Windows.GetForegroundWindow() == foreground) pressed(key, mods);
-                            }));
-                        return new IntPtr(1);
-                    }
-                }
+                return true;
             }
-            return CallNextHookEx(hook, code, message, data);
+            if (kind != 0x0100 && kind != 0x0104) return false;
+            if (released != null && handled.Contains(key)) return true;
+            if (!accepts(key, mods)) return false;
+            handled.Add(key);
+            owner.Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                if (current == this && owner.IsVisible && Windows.GetForegroundWindow() == foreground)
+                {
+                    pressed(key, mods);
+                }
+            }));
+            return true;
         }
 
         private void Finish(bool commit)
@@ -132,7 +144,7 @@ namespace GlassClicker
             if (hook == IntPtr.Zero) return;
             UnhookWindowsHookEx(hook);
             hook = IntPtr.Zero;
-            focusWatch.Stop();
+            if (focusWatch != null) focusWatch.Stop();
             mouse.Dispose();
             owner.Closed -= OwnerClosed;
         }
@@ -154,10 +166,11 @@ namespace GlassClicker
 
         private static bool NumberKey(int key, ModifierKeys mods, bool allowDecimal)
         {
-            if (mods == ModifierKeys.Control) return key == 'A' || key == 'V' || key == 'C';
+            if (mods == ModifierKeys.Control) return key == 'A' || key == 'V' || key == 'C' ||
+                key == 'X' || key == 'Z' || key == 'Y';
             if (mods != ModifierKeys.None && mods != ModifierKeys.Shift) return false;
             return key >= 0x30 && key <= 0x39 || key >= 0x60 && key <= 0x69 ||
-                allowDecimal && (key == 0x6E || key == 0xBE) ||
+                allowDecimal && (key == 0x6E || key == 0xBE || key == 0xBC) ||
                 key == 0x08 || key == 0x2E || key == 0x25 || key == 0x27 || key == 0x23 || key == 0x24 || key == 0x0D || key == 0x1B;
         }
 
@@ -171,10 +184,16 @@ namespace GlassClicker
                 try
                 {
                     if (key == 'A') field.SelectAll();
-                    else if (key == 'C' && size != 0) Clipboard.SetText(field.SelectedText);
+                    else if ((key == 'C' || key == 'X') && size != 0)
+                    {
+                        Clipboard.SetText(field.SelectedText);
+                        if (key == 'X') Replace(field, start, size, "");
+                    }
+                    else if (key == 'Z' && field.CanUndo) field.Undo();
+                    else if (key == 'Y' && field.CanRedo) field.Redo();
                     else if (key == 'V')
                     {
-                        var text = Clipboard.GetText();
+                        var text = RepeatTiming.NormalizeNumber(Clipboard.GetText(), allowDecimal);
                         if (text.Length > 0 && text.Length <= field.MaxLength &&
                             System.Linq.Enumerable.All(text, c => c >= '0' && c <= '9' || allowDecimal && c == '.'))
                             Replace(field, start, size, text);
@@ -192,6 +211,7 @@ namespace GlassClicker
                 case 0x23: field.Select(field.Text.Length, 0); return;
                 case 0x24: field.Select(0, 0); return;
                 case 0x6E:
+                case 0xBC:
                 case 0xBE: Replace(field, start, size, "."); return;
             }
             var digit = key >= 0x60 ? (char)('0' + key - 0x60) : (char)key;
@@ -203,7 +223,8 @@ namespace GlassClicker
             if (field.Text.Length - size + replacement.Length > field.MaxLength) return;
             if (size != 0 || replacement.Length != 0)
             {
-                field.Text = field.Text.Remove(start, size).Insert(start, replacement);
+                field.Select(start, size);
+                field.SelectedText = replacement;
                 UiSounds.Key();
             }
             field.Select(start + replacement.Length, 0);

@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 internal enum ClickButton { Left, Right }
-internal enum ClickOutcome { Sent, Wait, LostPoint, Blocked, Busy }
+internal enum ClickOutcome { Sent, Wait, LostPoint, Blocked, Busy, Background, UserActive, ReleaseFailed, InputHeld }
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct ScreenPoint

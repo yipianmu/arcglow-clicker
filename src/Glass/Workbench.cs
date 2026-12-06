@@ -6,6 +6,8 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
@@ -22,16 +24,54 @@ namespace GlassClicker
     internal sealed class ClickTask
     {
         public readonly RepeatWorker Worker = new RepeatWorker();
+        internal readonly TaskDisplayLabels Labels = new TaskDisplayLabels();
+        internal IntPtr OutlinedOutput, OutlinedEditor;
+        public long JournalId;
         public GlassOrb Orb;
         public TargetBinding Target, RunningTarget;
         public ScreenPoint Home;
         public ScreenPoint? EditorHome;
         public int Color;
-        public int IntervalVariation, RunSeconds;
-        public bool Infinite = true, ContinuousHold, Tracking;
+        public int IntervalVariation, RunSeconds, LostWindowSeconds, IdleSeconds;
+        public bool Infinite = true, ContinuousHold, Tracking, ForegroundOnly;
+        public bool SkipGroupStart;
+        public string Name, GroupName;
+        public Shortcut Hotkey;
+        public TaskShortcutMode HotkeyMode;
+        public bool HotkeyRegistered;
+        public ActionEditor.ViewState ActionDraft;
+        public WindowPicker.ViewState WindowSearch;
         public string Action = "左键", Interval = "100", Delay = "0", Hold = "0", Count = "100";
+        private string parsedText, labeledText, actionLabel;
+        private ActionSequence parsedAction;
+        public ActionSequence ParsedAction
+        {
+            get
+            {
+                if (parsedText == Action && parsedAction != null) return parsedAction;
+                parsedAction = ActionSequence.Parse(Action);
+                parsedText = Action;
+                return parsedAction;
+            }
+        }
+        public string ActionLabel
+        {
+            get
+            {
+                if (labeledText == Action && actionLabel != null) return actionLabel;
+                actionLabel = ParsedAction.Summary();
+                labeledText = Action;
+                return actionLabel;
+            }
+        }
+        public void InstallAction(ActionSequence action)
+        {
+            Action = parsedText = action.Source;
+            parsedAction = action;
+        }
         public TargetBinding OutputTarget { get { return Worker.State.HasSession ? RunningTarget : Target; } }
         public string TargetName { get { return Target == null ? "未选择窗口" : Target.Name; } }
+        public string DisplayName { get { return Name ?? "任务 " + (Color + 1); } }
         public bool OutputActive
         {
             get
@@ -52,35 +92,46 @@ namespace GlassClicker
                 if (!ContinuousHold) throw new FormatException("发送间隔请输入 10–60000 ms。");
                 interval = 100;
             }
-            if (!Int32.TryParse(Delay, out delay) || delay < 0 || delay > 600000)
-                throw new FormatException("启动延时请输入 0–600000 ms。");
-            if (!Int32.TryParse(Hold, out hold) || hold < 0 || hold > 60000)
+            if (!Int32.TryParse(Delay, out delay) || delay < 0 || delay > RepeatTiming.MaximumDelay)
+                throw new FormatException("启动延时请输入 0–" + RepeatTiming.MaximumDelay + " ms。");
+            if (!Int32.TryParse(Hold, out hold) || hold < 0 || hold > RepeatTiming.MaximumHold)
             {
                 if (!ContinuousHold) throw new FormatException("按住时长请输入 0–60000 ms。");
                 hold = 0;
             }
-            if (!Int64.TryParse(Count, out count) || count < 1 || count > 9999999)
+            if (!Int64.TryParse(Count, out count) || count < 1 || count > RepeatTiming.MaximumCount)
             {
                 if (!Infinite && !ContinuousHold) throw new FormatException("重复次数请输入 1–9999999。");
                 count = 100;
             }
             if (starting && Target == null) throw new FormatException("请先选择窗口，或把准星拖到目标窗口。");
-            return new SavedJob { Action = ActionSequence.Parse(Action).Text, Interval = interval, Delay = delay, Count = count,
+            var action = ParsedAction;
+            return new SavedJob { Name = Name, GroupName = GroupName, SkipGroupStart = SkipGroupStart,
+                Action = action.Source, CompiledAction = action, Interval = interval, Delay = delay, Count = count,
                 Hold = hold, ContinuousHold = ContinuousHold, Infinite = Infinite, Color = Color, Left = Home.X, Top = Home.Y,
-                IntervalVariation = IntervalVariation, RunSeconds = RunSeconds,
+                IntervalVariation = IntervalVariation, RunSeconds = RunSeconds, ForegroundOnly = ForegroundOnly,
+                LostWindowSeconds = LostWindowSeconds,
+                IdleSeconds = IdleSeconds,
+                Hotkey = Hotkey == null ? null : Hotkey.Text, CompiledHotkey = Hotkey, HotkeyMode = HotkeyMode,
                 EditorLeft = EditorHome.HasValue ? (int?)EditorHome.Value.X : null,
                 EditorTop = EditorHome.HasValue ? (int?)EditorHome.Value.Y : null,
                 Target = starting || Target == null ? null : Target.Export() };
         }
     }
 
-    internal sealed class Workbench : IDisposable
+    internal sealed partial class Workbench : IDisposable
     {
-        private const int ShortcutId = 1, OverlayKeyId = 2, EmergencyKeyId = 3;
+        [Flags]
+        private enum SystemInactivity { None = 0, Locked = 1, Disconnected = 2, Sleeping = 4 }
+        private const int ShortcutId = 1, OverlayKeyId = 2, EmergencyKeyId = 3, GroupPauseId = 4, FirstTaskKeyId = 100;
         private const uint F9 = 0x78, Control = 2, NoRepeat = 0x4000;
         private const long OrbsOnlyIdle = 4400, ProcessPanelIdle = 11000;
+        private const long RepeatSuggestionDelay = 20000;
+        private const long OutlineWatchdogMs = 1100, OutlineFallbackMs = 140;
+        private const uint WindowDestroyed = 0x8001, WindowHidden = 0x8003, WindowMoved = 0x800B, WindowNameChanged = 0x800C;
+        private static readonly TimeSpan ActiveUiPulse = TimeSpan.FromMilliseconds(65);
+        private static readonly TimeSpan IdleUiPulse = TimeSpan.FromMilliseconds(195);
         private const string Brand = "弧光";
-        private const string ProfileSuffix = ".clicker.json";
         private static readonly string DataRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "GlassClicker");
         private readonly Application app;
         private readonly bool rememberChanges;
@@ -89,27 +140,54 @@ namespace GlassClicker
         private readonly QuickMenu trayMenu;
         private readonly Drawing.Icon icon;
         private readonly WinEvent foregroundEvent;
-        private readonly WinEvent locationEvent;
-        private readonly IntPtr foregroundHook, locationHook;
-        private readonly DispatcherTimer frames, locatorPreview, settingsSaveTimer;
+        private readonly WinEvent surfaceEvent, lifecycleEvent;
+        private readonly IntPtr foregroundHook, surfaceHook, lifecycleHook;
+        private readonly DispatcherTimer frames, locatorPreview, layoutSaveTimer, settingsSaveTimer, undoTimer, hotkeyWatch;
+        private readonly DispatcherTimer displayRecovery, targetRecovery;
+        private bool watchingDisplayEvents;
         private readonly Stopwatch clock = Stopwatch.StartNew();
         private readonly List<ClickTask> tasks = new List<ClickTask>();
         private readonly List<RepeatWorker> retiring = new List<RepeatWorker>();
+        private readonly RunJournal runJournal = new RunJournal();
+        private long journalTaskSequence;
+        private RepeatWorker draftTrial;
+        private MousePressWatch repeatClickWatch;
+        private MousePressWatch repeatHandbackWatch;
+        private readonly List<RepeatWorker> repeatHandbacks = new List<RepeatWorker>();
+        private RepeatSuggestionWindow repeatSuggestion;
+        private readonly RepeatSuggestionCooldowns repeatCooldowns;
+        private RepeatWorker repeatTrial;
+        private IntPtr repeatTrialTarget;
+        private long repeatSuggestionsPausedUntil;
+        private ClickTask draftTask;
         private readonly List<Motion> motions = new List<Motion>();
         private readonly Dictionary<IntPtr, WindowOutline> outlines = new Dictionary<IntPtr, WindowOutline>();
+        private readonly Dictionary<IntPtr, List<int>> outlineGroups = new Dictionary<IntPtr, List<int>>();
+        private readonly Stack<List<int>> outlineColors = new Stack<List<int>>();
+        private readonly List<IntPtr> retiredOutlines = new List<IntPtr>();
+        private readonly HashSet<IntPtr> movedOutlines = new HashSet<IntPtr>();
+        private readonly List<IntPtr> outlineMoves = new List<IntPtr>();
         private readonly string dataRoot, profilesRoot, layoutPath, preferencePath, settingsPath;
+        private readonly ProfileStore profiles;
+        private readonly SessionSaveQueue layoutSaver;
         private readonly AppSettings preferences;
         private readonly GlassOrb hub = new GlassOrb(Palette.Get(0), true);
         private readonly Dictionary<ClickTask, ProcessRow> processRows = new Dictionary<ClickTask, ProcessRow>();
-        private Shortcut shortcut, emergencyKey;
-        private bool emergencyRegistered;
+        private Shortcut shortcut, emergencyKey, groupPauseKey;
+        private bool emergencyRegistered, groupPauseRegistered;
+        private SystemInactivity inactiveSystem;
+        private bool systemMonitoring;
+        private int shortCutSuspensions, overlaySuspensions;
         private int overlayModifiers = -1;
         private int suspendedOverlayModifiers = -1;
         private bool keyRegistered, keySuspended, expanded, packing, hidden, exiting, disposed, rendering;
         private ScreenPoint hubHome;
         private TaskPanel panel;
         private SettingsDialog settingsDialog;
+        internal bool ProfileLibraryBusy { get; private set; }
         private GuideWindow guide;
+        private DiagnosticsWindow diagnosticsWindow;
+        private DiagnosticsWindow.ViewState hiddenDiagnostics;
         private Locator locator;
         private ClickTask locatorTask;
         private bool drawingLocator;
@@ -117,13 +195,14 @@ namespace GlassClicker
         private IntPtr pointedWindow, previewCandidate;
         private ClickTask tracking;
         private MousePressWatch targetPicker;
-        private IntPtr lastForeground;
+        private IntPtr lastForeground, lastOutputForeground;
         private GlassWindow status;
         private EdgeLight statusEdge;
         private GlassOrb statusAnchor;
         private ScreenPoint? statusHome;
         private ClickTask hiddenEditor;
         private ScreenPoint? hiddenEditorPosition;
+        private bool hiddenActionOpen, hiddenPickerOpen;
         private GlassOrb hiddenStatusAnchor;
         private ScreenPoint? hiddenStatusPosition;
         private bool hiddenWasExpanded;
@@ -132,32 +211,45 @@ namespace GlassClicker
         private int removedIndex;
         private long undoUntil;
         private Button statusStart;
-        private long lastLabels, trayRefresh, lastOutlineLayout, lastRecovery;
-        private long shortcutRetry;
-        private long saveAt;
+        private Button statusAdd;
+        private StackPanel statusRows;
+        private Border statusCard;
+        private ClickTask[] latestJoined = new ClickTask[0];
+        private long lastLabels, trayRefresh, lastOutlineLayout;
+        private bool trayShowsCount;
         private long lastInteraction, mergeAt;
         private TimeSpan lastFrame = TimeSpan.MinValue;
         private ClickTask mergeAfterEditor;
-        private bool outlineDirty = true, outlineQueued, editingPauseQueued;
+        private bool outlineDirty = true, outlineQueued, labelsQueued, editingPauseQueued;
         private string profileName;
+        private string startupSettingsNotice, lastLayoutError;
         private ProfileDialog profileBrowser;
+        private ProfileTaskWindow profileTaskWindow;
+        private TaskGroupsWindow taskGroupsWindow;
+        private ProfileDialog.ViewState hiddenProfiles;
+        private ProfileTaskWindow.ViewState hiddenProfileTasks;
         private readonly List<Motion> movedThisFrame = new List<Motion>();
         private readonly List<Action> finishedThisFrame = new List<Action>();
+        private readonly List<Color> activeColors = new List<Color>(LayoutFile.MaxJobs);
 
         public string ShortcutText { get { return shortcut.Text; } }
         public bool ShortcutAvailable { get { return keyRegistered; } }
         public string EmergencyKeyText { get { return emergencyKey.Text; } }
         public bool EmergencyKeyAvailable { get { return emergencyRegistered; } }
+        public string GroupPauseKeyText { get { return groupPauseKey == null ? null : groupPauseKey.Text; } }
+        public bool GroupPauseKeyAvailable { get { return groupPauseRegistered; } }
         public string OverlayKeyText { get { return overlayModifiers < 0 ? null : overlayModifiers == 0 ? "F9" : "Ctrl+F9"; } }
         public bool HasRunningJobs { get { return tasks.Any(task => task.Worker.State.HasSession); } }
         public bool LocatorVisible { get { return locator != null; } }
         public bool PauseOthersWhileEditing { get { return preferences.PauseOthersWhileEditing; } }
+        public bool PauseOnSystemInactivity { get { return preferences.PauseOnSystemInactivity; } }
         public bool ShowClickCounts { get { return preferences.ShowClickCounts; } }
         public bool IntervalAsRate { get { return preferences.IntervalAsRate; } }
         public bool RememberPanelPosition { get { return preferences.RememberPanelPosition; } }
         public bool RestoreLayoutOnStart { get { return preferences.RestoreLayoutOnStart; } }
         public bool AlwaysOnTop { get { return preferences.AlwaysOnTop; } }
         public bool InterfaceSounds { get { return preferences.InterfaceSounds; } }
+        public bool RepeatClickSuggestions { get { return repeatClickWatch != null && repeatClickWatch.Available; } }
         public int InterfaceSoundVolume { get { return preferences.InterfaceSoundVolume ?? AppSettings.DefaultInterfaceVolume; } }
         public string CurrentProfileName { get { return profileName; } }
         public int OutlineStrength { get { return preferences.OutlineStrength; } }
@@ -167,36 +259,88 @@ namespace GlassClicker
         private static bool CountsAsGroupOutput(ClickTask task)
         {
             var state = task.Worker.State;
-            return state.Running || state.PausedForEditing;
+            return state.Running || state.PausedForEditing || state.PausedForSystem;
         }
 
         [STAThread]
-        private static void Main(string[] args)
+        private static int Main(string[] args)
         {
+            LaunchOptions options;
+            try
+            {
+                options = LaunchOptions.Parse(args);
+                if (options.Help)
+                {
+                    MessageBox.Show(LaunchOptions.HelpText, "弧光连点器");
+                    return 0;
+                }
+                if (options.Validation != null) return options.Validate();
+            }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                MessageBox.Show(error.Message + Environment.NewLine + LaunchOptions.HelpText, "弧光启动参数",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return 2;
+            }
+
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-            var preset = args.Length == 1 ? args[0] : null;
-            using (var workbench = new Workbench(app, preset)) app.Run();
+            if (options.Preset != null && options.Directory == null)
+            {
+                using (var workbench = new Workbench(app, options.Preset)) return app.Run();
+            }
+            using (var instance = new WorkspaceInstance(options.Directory ?? DataRoot))
+            {
+                if (!instance.IsOwner) return 0;
+                using (var workbench = new Workbench(app, options.Preset, options.Directory))
+                {
+                    var activate = ThreadPool.RegisterWaitForSingleObject(instance.Activate, (state, timedOut) =>
+                        app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(workbench.ShowFromTray)), null, -1, false);
+                    try { return app.Run(); }
+                    finally { activate.Unregister(null); }
+                }
+            }
         }
 
         private Workbench(Application app, string preset)
+            : this(app, preset, null)
+        {
+        }
+
+        private Workbench(Application app, string preset, string directory)
         {
             this.app = app;
-            rememberChanges = preset == null;
-            dataRoot = rememberChanges ? DataRoot : Path.GetDirectoryName(Path.GetFullPath(preset));
+            repeatCooldowns = new RepeatSuggestionCooldowns(() => clock.ElapsedMilliseconds);
+            rememberChanges = preset == null || directory != null;
+            dataRoot = directory ?? (preset == null ? DataRoot : Path.GetDirectoryName(Path.GetFullPath(preset)));
             profilesRoot = Path.Combine(dataRoot, "配置");
+            profiles = new ProfileStore(profilesRoot);
             layoutPath = Path.Combine(dataRoot, "当前配置.clicker.json");
+            layoutSaver = new SessionSaveQueue(layoutPath, (generation, error) =>
+            {
+                if (app.Dispatcher.HasShutdownStarted) return;
+                app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                {
+                    if (!disposed && !exiting && layoutSaver.IsLatest(generation)) ReportLayoutSave(error);
+                }));
+            });
             preferencePath = Path.Combine(dataRoot, "快捷键.txt");
             settingsPath = Path.Combine(dataRoot, "设置.json");
             preferences = ReadSettings();
+            if (preferences.PausedRepeatApplications != null)
+                pausedRepeatApplications.UnionWith(preferences.PausedRepeatApplications.Where(CanPauseRepeatApplication));
             preferences.InterfaceSoundVolume = InterfaceSoundVolume;
             UiSounds.Configure(InterfaceSounds, InterfaceSoundVolume);
             emergencyKey = Shortcut.Parse(preferences.EmergencyKey);
+            if (!String.IsNullOrWhiteSpace(preferences.GroupPauseHotkey)) groupPauseKey = Shortcut.Parse(preferences.GroupPauseHotkey);
             lastForeground = Windows.ForegroundTarget();
             var area = Glass.Screen(Windows.Cursor()).WorkingArea;
             hubHome = new ScreenPoint(area.Right - 160, area.Top + (int)(area.Height * .62));
             var parameters = new HwndSourceParameters("GlassClicker messages") { ParentWindow = new IntPtr(-3) };
             messages = new HwndSource(parameters);
             messages.AddHook(MessageReceived);
+            hotkeyWatch = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(1500) };
+            hotkeyWatch.Tick += (sender, args) => RetryHotkeys();
             shortcut = ReadShortcut();
             if (rememberChanges)
             {
@@ -204,13 +348,53 @@ namespace GlassClicker
                 emergencyRegistered = RegisterEmergencyKey(emergencyKey);
             }
 
-            foregroundEvent = (hook, kind, window, objectId, childId, thread, time) => ObserveForeground();
-            foregroundHook = SetWinEventHook(3, 3, IntPtr.Zero, foregroundEvent, 0, 0, 2);
-            locationEvent = (hook, kind, window, objectId, childId, thread, time) =>
+            foregroundEvent = (hook, kind, window, objectId, childId, thread, time) =>
             {
-                if (objectId == 0 && childId == 0 && outlines.ContainsKey(window)) QueueOutlineLayout();
+                if (repeatClickWatch != null) repeatClickWatch.ObserveForegroundChange(window, time);
+                ObserveForeground();
             };
-            locationHook = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, locationEvent, 0, 0, 2);
+            foregroundHook = SetWinEventHook(3, 3, IntPtr.Zero, foregroundEvent, 0, 0, 2);
+            lastOutputForeground = Windows.Root(Windows.CurrentForeground());
+            surfaceEvent = (hook, kind, window, objectId, childId, thread, time) =>
+            {
+                if (objectId != 0 || childId != 0) return;
+                if (kind == WindowNameChanged)
+                {
+                    TargetWindowChanged(window, title: true);
+                    UpdateRecentWindow(window, renamed: true);
+                    return;
+                }
+                if (repeatClickWatch != null) repeatClickWatch.ObserveWindowMoved(window, time);
+                QueueOutlineMovement(window);
+                if (repeatSuggestion != null) repeatSuggestion.QueuePointRefresh(window);
+            };
+            surfaceHook = SetWinEventHook(WindowMoved, WindowNameChanged, IntPtr.Zero, surfaceEvent, 0, 0, 2);
+            lifecycleEvent = (hook, kind, window, objectId, childId, thread, time) =>
+            {
+                if (objectId != 0 || childId != 0) return;
+                if (repeatClickWatch != null && (kind == WindowDestroyed || kind == WindowHidden))
+                    repeatClickWatch.ObserveWindowUnavailable(window, time);
+                if (kind != WindowDestroyed)
+                {
+                    TargetWindowChanged(window, visibility: true);
+                    QueueOutlineMovement(window);
+                    if (repeatSuggestion != null) repeatSuggestion.QueuePointRefresh(window);
+                    return;
+                }
+                if (!Windows.RetireWindow(window, thread, time)) return;
+                TargetWindowChanged(window, retired: true);
+                QueueOutlineLayout();
+                UpdateGroupStarts();
+                RetirePausedRepeatWindow(window);
+                UpdateRecentWindow(window);
+                if (repeatSuggestion != null && repeatSuggestion.TargetWindow == window)
+                    ObserveSuggestionForeground(IntPtr.Zero, RunEnd.TargetLost);
+                else if (repeatSuggestion != null) repeatSuggestion.QueuePointRefresh(window);
+                foreach (var task in tasks) task.Worker.NotifyTargetRetired(window);
+                if (draftTrial != null) draftTrial.NotifyTargetRetired(window);
+                if (repeatTrial != null) repeatTrial.NotifyTargetRetired(window);
+            };
+            lifecycleHook = SetWinEventHook(WindowDestroyed, WindowHidden, IntPtr.Zero, lifecycleEvent, 0, 0, 2);
 
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("clicker.ico"))
             using (var resource = new Drawing.Icon(stream)) icon = (Drawing.Icon)resource.Clone();
@@ -240,10 +424,24 @@ namespace GlassClicker
             hub.ProcessMenu = index => OrbMenu(tasks[index]);
             hub.ContextMenu = OrbMenu(null);
 
-            frames = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(65) };
+            frames = new DispatcherTimer(DispatcherPriority.Background) { Interval = IdleUiPulse };
             frames.Tick += (sender, args) => Tick();
+            targetRecovery = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(950) };
+            targetRecovery.Tick += (sender, args) => RecoverIdleTargets();
+            displayRecovery = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(120) };
+            displayRecovery.Tick += (sender, args) =>
+            {
+                if (PointerDrag.InProgress || packing || motions.Count != 0) return;
+                displayRecovery.Stop();
+                RecoverDisplayPlacement();
+            };
             locatorPreview = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(32) };
             locatorPreview.Tick += (sender, args) => RefreshLocatorPreview();
+            layoutSaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(450) };
+            layoutSaveTimer.Tick += (sender, args) =>
+            {
+                if (!PointerDrag.InProgress) EnqueueLayoutSave();
+            };
             settingsSaveTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(250) };
             settingsSaveTimer.Tick += (sender, args) =>
             {
@@ -251,9 +449,15 @@ namespace GlassClicker
                 var error = SaveSettings();
                 if (error != null) ConfigurationNotice(settingsDialog, error);
             };
+            undoTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(7500) };
+            undoTimer.Tick += (sender, args) =>
+            {
+                undoTimer.Stop();
+                if (undoToast != null && !undoToast.IsMouseOver) ForgetRemoval();
+            };
             var first = MakeTask(null, 0);
             var initialLayout = StartupLayout(preset);
-            var fresh = initialLayout == null || !File.Exists(initialLayout);
+            var fresh = initialLayout == null || !LayoutFile.ExistsWithBackup(initialLayout);
             var pointer = Windows.Cursor();
             if (fresh)
             {
@@ -265,7 +469,13 @@ namespace GlassClicker
             if (fresh) hubHome = first.Home;
             if (initialLayout != null)
             {
-                try { LoadLayout(LayoutFile.Read(initialLayout), preset == null); }
+                try
+                {
+                    var recovered = false;
+                    var layout = preset == null ? LayoutFile.ReadSession(initialLayout, out recovered) : LayoutFile.Read(initialLayout);
+                    LoadLayout(layout, preset == null);
+                    if (recovered) Report("当前布局无法读取，已打开上一份布局。", true);
+                }
                 catch (Exception error)
                 {
                     if (!IsConfigError(error)) throw;
@@ -273,15 +483,31 @@ namespace GlassClicker
                     Report("打开配置失败。" + error.Message, true);
                 }
             }
+            if (startupSettingsNotice != null) Report(startupSettingsNotice, true);
+            if (PauseOnSystemInactivity)
+            {
+                var systemError = UpdateSystemMonitoring(true);
+                if (systemError != null) Report(systemError, true);
+            }
+            app.SessionEnding += SessionEnding;
+            SystemParameters.StaticPropertyChanged += DesktopPropertyChanged;
+            try
+            {
+                SystemEvents.DisplaySettingsChanged += DisplaySettingsChanged;
+                watchingDisplayEvents = true;
+            }
+            catch (InvalidOperationException) { }
+            catch (ExternalException) { }
+            ArmHotkeyWatch();
             RefreshLabels();
-            frames.Start();
             SetRendering(true);
+            if (preferences.RepeatClickSuggestions && !RestoreRepeatPause()) ObserveRepeatedClicks(true);
             if (rememberChanges) app.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(ShowFirstGuide));
         }
 
         private string StartupLayout(string preset)
         {
-            return preset ?? (RestoreLayoutOnStart && File.Exists(layoutPath) ? layoutPath : null);
+            return preset ?? (RestoreLayoutOnStart && LayoutFile.ExistsWithBackup(layoutPath) ? layoutPath : null);
         }
 
         private QuickMenu CreateTrayMenu()
@@ -296,8 +522,24 @@ namespace GlassClicker
             menu.Opened += (sender, args) => Touch();
             var visibility = menu.Add("隐藏悬浮界面", "M1 7 Q7 1 13 7 Q7 13 1 7 Z M5 7 A2 2 0 1 1 9 7 A2 2 0 1 1 5 7", ToggleVisibility);
             var panelItem = menu.Add("打开连点面板", "M2 2 H12 V12 H2 Z M2 5 H12 M5 8 H9", ToggleOverlay);
+            var groupsItem = menu.Add("任务分组", TaskGroupsWindow.Glyph, () => ShowTaskGroups(null));
             var output = menu.Add("开始全部", "M4 2 L12 7 L4 12 Z", ToggleAll);
+            var boundOnly = menu.Add("启动已绑定的任务", "M4 2 L12 7 L4 12 Z", StartBoundTasks);
+            var pauseAll = menu.Add("暂停全部", "M5 2 V12 M9 2 V12", () => PauseGroup(true));
+            var resumeAll = menu.Add("继续全部", "M4 2 L12 7 L4 12 Z", () => PauseGroup(false));
+            var stopAll = menu.Add("停止全部", "M3 3 H11 V11 H3 Z", () => StopAll());
+            var takeover = menu.Add("返回接手卡片", TakeoverGlyph, () => ShowTakeoverStatus(null));
+            var repeated = menu.Add("重复点击建议", "M3 4 H11 V7 M11 7 L9 5 M11 7 L13 5 M11 10 H3 V7", () =>
+            {
+                var error = ChangeRepeatClickSuggestions(!RepeatSuggestionsEnabled);
+                if (error != null) Report(error, true);
+            });
+            repeated.IsCheckable = true;
+            var recentSuggestion = menu.Add("最近点击建议", "M3 2 H11 V12 H3 Z M5 5 H9 M5 8 H9", ReviewRecentRepeat);
+            var repeatPause = menu.Add("暂停建议 10 分钟", "M5 2 V12 M9 2 V12", ToggleRepeatSuggestionPause);
+            menu.Add("建议设置", "M1 7 H4 L6 3 L8 10 L10 5 H13", () => ShowRepeatSuggestionControls(null));
             menu.Add("设置", Glass.GearGlyph, ShowSettings);
+            menu.Add("运行诊断", "M2 2 H12 V12 H2 Z M4 8 L6 6 L8 9 L10 4", () => ShowDiagnostics(null));
             menu.Separate();
             menu.Add("退出弧光", "M7 1 V7 M4 3 A5 5 0 1 0 10 3", Quit);
             menu.Opened += (sender, args) =>
@@ -305,6 +547,21 @@ namespace GlassClicker
                 visibility.Header = hidden ? "显示悬浮界面" : "隐藏悬浮界面";
                 panelItem.Header = panel != null || status != null ? "收纳连点面板" : "打开连点面板";
                 output.Header = Running ? "停止全部" : "开始全部";
+                boundOnly.Visibility = tasks.Any(task => !task.SkipGroupStart && !task.Worker.State.HasSession &&
+                    task.Target != null && task.Target.Window != IntPtr.Zero) ? Visibility.Visible : Visibility.Collapsed;
+                pauseAll.Visibility = ResumeOrPauseAvailable(false) ? Visibility.Visible : Visibility.Collapsed;
+                resumeAll.Visibility = ResumeOrPauseAvailable(true) ? Visibility.Visible : Visibility.Collapsed;
+                stopAll.Visibility = (HasRunningJobs || PendingGroupStarts != 0) && !Running ? Visibility.Visible : Visibility.Collapsed;
+                takeover.Visibility = HiddenTakeover(null) != null ? Visibility.Visible : Visibility.Collapsed;
+                groupsItem.Header = PendingGroupStarts == 0 ? "任务分组" : "任务分组 · " + PendingGroupStarts + " 项预约";
+                repeated.IsChecked = RepeatSuggestionsEnabled;
+                repeated.Header = RepeatSuggestionsEnabled ? "关闭重复点击建议" : "开启重复点击建议";
+                var hasRepeat = HasRecentRepeat();
+                recentSuggestion.Visibility = hasRepeat ? Visibility.Visible : Visibility.Collapsed;
+                recentSuggestion.Header = hasRepeat && TrayOnlyRepeatSuggestions && recentRepeats.Count != 0 ?
+                    "最近点击建议 · " + recentRepeats.Count : "最近点击建议";
+                repeatPause.Visibility = RepeatSuggestionsEnabled ? Visibility.Visible : Visibility.Collapsed;
+                repeatPause.Header = RepeatSuggestionsPaused ? "恢复重复点击建议" : "暂停建议 10 分钟";
             };
             return menu;
         }
@@ -318,55 +575,231 @@ namespace GlassClicker
 
         private Shortcut ReadShortcut()
         {
-            try { if (File.Exists(preferencePath)) return Shortcut.Parse(File.ReadAllText(preferencePath)); }
+            try { if (File.Exists(preferencePath)) return Shortcut.Parse(LayoutFile.ReadBounded(preferencePath, 1024).Trim()); }
             catch (Exception error) { if (!IsConfigError(error)) throw; }
             return Shortcut.Parse(AppSettings.DefaultShortcut);
         }
 
         private IntPtr MessageReceived(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (message != 0x0312) return IntPtr.Zero;
-            if (wParam.ToInt32() == EmergencyKeyId && emergencyRegistered)
+            if (message != 0x0312 || exiting || disposed) return IntPtr.Zero;
+            if (wParam.ToInt32() == EmergencyKeyId && emergencyRegistered && emergencyKey.MatchesMessage(lParam))
             {
                 handled = true;
-                StopAll();
+                StopAll(RunEnd.Emergency);
                 Report("已紧急停止全部输出");
+                return IntPtr.Zero;
+            }
+            if (wParam.ToInt32() == OverlayKeyId)
+            {
+                if (overlayModifiers >= 0 && Shortcut.MatchesMessage(lParam, (int)F9, (uint)overlayModifiers))
+                {
+                    handled = true;
+                    ToggleVisibility();
+                }
                 return IntPtr.Zero;
             }
             if (keySuspended) return IntPtr.Zero;
             switch (wParam.ToInt32())
             {
                 case ShortcutId:
-                    if (keyRegistered) { handled = true; ToggleAll(); }
+                    if (keyRegistered && shortcut.MatchesMessage(lParam)) { handled = true; ToggleAll(); }
                     break;
-                case OverlayKeyId:
-                    if (overlayModifiers >= 0) { handled = true; ToggleVisibility(); }
+                case GroupPauseId:
+                    if (groupPauseRegistered && groupPauseKey.MatchesMessage(lParam))
+                    {
+                        handled = true;
+                        PauseGroup(ResumeOrPauseAvailable(false));
+                    }
+                    break;
+                default:
+                    var id = wParam.ToInt32() - FirstTaskKeyId;
+                    if (id < 0 || id >= LayoutFile.MaxJobs) break;
+                    var task = tasks.Find(item => item.Color == id);
+                    if (task != null && task.HotkeyRegistered && task.Hotkey.MatchesMessage(lParam))
+                    {
+                        handled = true;
+                        HandleTaskShortcut(task);
+                    }
                     break;
             }
             return IntPtr.Zero;
         }
 
-        public void SuspendShortcut()
+        public void SuspendShortcut(bool suspendVisibility = true)
         {
-            if (!keySuspended) suspendedOverlayModifiers = overlayModifiers;
+            if (suspendVisibility && overlaySuspensions++ == 0)
+            {
+                suspendedOverlayModifiers = overlayModifiers;
+                ReleaseOverlayKey();
+            }
+            if (shortCutSuspensions++ != 0) return;
             keySuspended = true;
-            ReleaseShortcut();
+            ReleaseStartKey();
+            ReleaseExtraShortcuts();
+            ArmHotkeyWatch();
         }
 
         private void ReleaseShortcut()
         {
+            ReleaseStartKey();
+            ReleaseOverlayKey();
+        }
+
+        private void ReleaseStartKey()
+        {
             if (keyRegistered) UnregisterHotKey(messages.Handle, ShortcutId);
-            if (overlayModifiers >= 0) UnregisterHotKey(messages.Handle, OverlayKeyId);
             keyRegistered = false;
+        }
+
+        private void ReleaseOverlayKey()
+        {
+            if (overlayModifiers >= 0) UnregisterHotKey(messages.Handle, OverlayKeyId);
             overlayModifiers = -1;
         }
 
-        public void ResumeShortcut()
+        public void ResumeShortcut(bool suspendVisibility = true)
         {
-            keySuspended = false;
-            suspendedOverlayModifiers = -1;
-            if (!keyRegistered) keyRegistered = RegisterShortcut(shortcut);
+            if (suspendVisibility && overlaySuspensions > 0) overlaySuspensions--;
+            if (shortCutSuspensions > 0) shortCutSuspensions--;
+            if (exiting || disposed) return;
+            if (shortCutSuspensions == 0)
+            {
+                keySuspended = false;
+                if (!keyRegistered) keyRegistered = RegisterShortcut(shortcut);
+                RegisterExtraShortcuts();
+            }
+            if (overlaySuspensions == 0)
+            {
+                suspendedOverlayModifiers = -1;
+                RegisterOverlayKey();
+            }
+            ArmHotkeyWatch();
+        }
+
+        private void ReleaseExtraShortcuts()
+        {
+            if (groupPauseRegistered) UnregisterHotKey(messages.Handle, GroupPauseId);
+            groupPauseRegistered = false;
+            foreach (var task in tasks) ReleaseTaskShortcut(task);
+        }
+
+        private void ReleaseTaskShortcut(ClickTask task)
+        {
+            if (task.Worker.WatchingTrigger) task.Worker.Stop(RunEnd.ShortcutChanged);
+            if (task.HotkeyRegistered) UnregisterHotKey(messages.Handle, FirstTaskKeyId + task.Color);
+            task.HotkeyRegistered = false;
+        }
+
+        private void HandleTaskShortcut(ClickTask task)
+        {
+            switch (task.HotkeyMode)
+            {
+                case TaskShortcutMode.Once:
+                    if (!task.Worker.State.HasSession) StartJobs(new[] { task }, true, source: RunSource.ShortcutOnce);
+                    break;
+                case TaskShortcutMode.WhileHeld:
+                    if (!task.Worker.State.HasSession && task.Hotkey.PhysicallyHeld())
+                        StartJobs(new[] { task }, false, task.Hotkey, source: RunSource.ShortcutHeld);
+                    break;
+                default: ToggleTask(task, RunSource.Shortcut); break;
+            }
+        }
+
+        public void ChangeTaskShortcutMode(ClickTask task, TaskShortcutMode mode)
+        {
+            if (!tasks.Contains(task) || task.HotkeyMode == mode) return;
+            if (task.Worker.WatchingTrigger) task.Worker.Stop(RunEnd.ShortcutChanged);
+            task.HotkeyMode = mode;
+            ScheduleLayoutSave();
+        }
+
+        private bool RegisterAdditional(int id, Shortcut key)
+        {
+            return RegisterHotKey(messages.Handle, id, key.Modifiers | NoRepeat, (uint)key.Key);
+        }
+
+        private void RegisterExtraShortcuts()
+        {
+            if (groupPauseKey != null && !groupPauseRegistered)
+                groupPauseRegistered = RegisterAdditional(GroupPauseId, groupPauseKey);
+            foreach (var task in tasks)
+                if (task.Hotkey != null && !task.HotkeyRegistered)
+                    task.HotkeyRegistered = RegisterAdditional(FirstTaskKeyId + task.Color, task.Hotkey);
+        }
+
+        private bool IsAssigned(Shortcut key, ClickTask except = null, bool includeGroup = true)
+        {
+            return includeGroup && key.SameKeys(groupPauseKey) || tasks.Any(task => task != except && key.SameKeys(task.Hotkey));
+        }
+
+        private bool IsOverlayKey(Shortcut key)
+        {
+            var modifiers = overlaySuspensions == 0 ? overlayModifiers : suspendedOverlayModifiers;
+            return key.Key == F9 && modifiers >= 0 && key.Modifiers == (uint)modifiers;
+        }
+
+        public string ChangeAdditionalShortcut(ClickTask task, string text)
+        {
+            if (task != null && !tasks.Contains(task)) return "这枚连点已移除";
+            var key = String.IsNullOrEmpty(text) ? null : Shortcut.Parse(text);
+            if (key != null && (key.SameKeys(shortcut) || key.SameKeys(emergencyKey) || IsOverlayKey(key) ||
+                IsAssigned(key, task, task != null))) return key.Text + " 已用于弧光的其他操作";
+            var old = task == null ? groupPauseKey : task.Hotkey;
+            var id = task == null ? GroupPauseId : FirstTaskKeyId + task.Color;
+            var registered = task == null ? groupPauseRegistered : task.HotkeyRegistered;
+            if (registered && key != null && key.SameKeys(old)) return null;
+            if (task != null && task.Worker.WatchingTrigger) task.Worker.Stop(RunEnd.ShortcutChanged);
+            if (registered) UnregisterHotKey(messages.Handle, id);
+            var accepted = key != null && RegisterAdditional(id, key);
+            if (key != null && !accepted)
+            {
+                var restored = registered && RegisterAdditional(id, old);
+                if (task == null) groupPauseRegistered = restored;
+                else task.HotkeyRegistered = restored;
+                ArmHotkeyWatch();
+                return key.Text + " 正被占用";
+            }
+            if (task == null)
+            {
+                groupPauseKey = key;
+                groupPauseRegistered = accepted;
+                preferences.GroupPauseHotkey = GroupPauseKeyText;
+                ArmHotkeyWatch();
+                return SaveSettings();
+            }
+            task.Hotkey = key;
+            task.HotkeyRegistered = accepted;
+            ArmHotkeyWatch();
+            ScheduleLayoutSave();
+            return null;
+        }
+
+        private void ArmHotkeyWatch()
+        {
+            var needsRetry = !exiting && !disposed && (rememberChanges && (!emergencyRegistered ||
+                overlaySuspensions == 0 && overlayModifiers < 0) ||
+                !keySuspended && (!keyRegistered ||
+                    groupPauseKey != null && !groupPauseRegistered ||
+                    tasks.Any(task => task.Hotkey != null && !task.HotkeyRegistered)));
+            if (needsRetry) hotkeyWatch.Start();
+            else hotkeyWatch.Stop();
+        }
+
+        private void RetryHotkeys()
+        {
+            if (rememberChanges && !emergencyRegistered) emergencyRegistered = RegisterEmergencyKey(emergencyKey);
+            if (!keySuspended)
+            {
+                if (!keyRegistered)
+                {
+                    keyRegistered = RegisterShortcut(shortcut);
+                    if (keyRegistered && panel != null) panel.ShortcutRestored();
+                }
+                RegisterExtraShortcuts();
+            }
             RegisterOverlayKey();
+            ArmHotkeyWatch();
         }
 
         private bool RegisterShortcut(Shortcut candidate)
@@ -382,9 +815,7 @@ namespace GlassClicker
         public string ChangeEmergencyKey(string value)
         {
             var candidate = Shortcut.Parse(value);
-            var overlay = keySuspended ? suspendedOverlayModifiers : overlayModifiers;
-            if (candidate.Key == shortcut.Key && candidate.Modifiers == shortcut.Modifiers ||
-                candidate.Key == F9 && overlay >= 0 && candidate.Modifiers == (uint)overlay)
+            if (candidate.SameKeys(shortcut) || IsOverlayKey(candidate) || IsAssigned(candidate))
                 return candidate.Text + " 已用于弧光的其他操作";
             if (candidate.Text == emergencyKey.Text && emergencyRegistered) return null;
             var wasRegistered = emergencyRegistered;
@@ -393,16 +824,18 @@ namespace GlassClicker
             if (!emergencyRegistered)
             {
                 emergencyRegistered = wasRegistered && RegisterEmergencyKey(emergencyKey);
+                ArmHotkeyWatch();
                 return candidate.Text + " 正被占用";
             }
             emergencyKey = candidate;
             preferences.EmergencyKey = candidate.Text;
+            ArmHotkeyWatch();
             return SaveSettings();
         }
 
         private void RegisterOverlayKey()
         {
-            if (!rememberChanges || overlayModifiers >= 0) return;
+            if (!rememberChanges || overlayModifiers >= 0 || overlaySuspensions != 0) return;
             if (RegisterHotKey(messages.Handle, OverlayKeyId, NoRepeat, F9)) overlayModifiers = 0;
             else if (RegisterHotKey(messages.Handle, OverlayKeyId, Control | NoRepeat, F9)) overlayModifiers = (int)Control;
         }
@@ -431,30 +864,64 @@ namespace GlassClicker
             {
                 hiddenEditor = panel == null ? null : panel.Task;
                 hiddenEditorPosition = panel == null ? (ScreenPoint?)null : panel.Position;
+                hiddenActionOpen = panel != null && panel.ActionEditing;
+                hiddenPickerOpen = panel != null && panel.WindowPicking;
                 hiddenStatusAnchor = statusAnchor;
                 hiddenStatusPosition = status == null ? (ScreenPoint?)null : status.Position;
                 hiddenWasExpanded = expanded;
+                hiddenDiagnostics = diagnosticsWindow == null ? null : diagnosticsWindow.CaptureView();
+                hiddenProfiles = profileBrowser == null ? null : profileBrowser.CaptureView();
+                hiddenProfileTasks = profileTaskWindow == null ? null : profileTaskWindow.CaptureView();
                 HideOrbs();
                 return;
             }
             var editor = hiddenEditor;
             var editorPosition = hiddenEditorPosition;
+            var showAction = hiddenActionOpen;
+            var showPicker = hiddenPickerOpen;
             var anchor = hiddenStatusAnchor;
             var position = hiddenStatusPosition;
+            var history = hiddenDiagnostics;
+            var profilesView = hiddenProfiles;
+            var tasksView = hiddenProfileTasks;
+            hiddenDiagnostics = null;
+            hiddenProfiles = null;
+            hiddenProfileTasks = null;
             expanded = hiddenWasExpanded && tasks.Count > 1;
             ShowOrbs();
             if (editor != null && tasks.Contains(editor))
             {
                 ShowEditor(editor);
-                if (panel != null && editorPosition.HasValue) panel.Move(editorPosition.Value);
+                if (panel != null)
+                {
+                    if (editorPosition.HasValue) panel.Move(editorPosition.Value);
+                    if (showAction) panel.EditAction();
+                    else if (showPicker) panel.ChooseWindowFromList();
+                }
             }
             else if (anchor != null && (anchor == hub || tasks.Any(task => task.Orb == anchor))) OpenStatus(anchor, position);
+            if (history != null)
+            {
+                if (history.SettingsOwner) ShowSettings();
+                var owner = history.SettingsOwner ? settingsDialog : history.TaskOwner ? (GlassWindow)panel :
+                    history.ProcessOwner ? status : null;
+                ShowDiagnostics(owner, history);
+            }
+            if (profilesView != null)
+            {
+                if (profilesView.SettingsOwner) ShowSettings();
+                var owner = profilesView.SettingsOwner ? settingsDialog : profilesView.TaskOwner ? (GlassWindow)panel :
+                    profilesView.ProcessOwner ? status : null;
+                ShowConfiguration(owner, profilesView);
+                if (tasksView != null && profileBrowser != null) PreviewProfileTasks(tasksView.Source, tasksView);
+            }
         }
 
         private void ShowFromTray()
         {
             if (exiting || disposed) return;
             if (hidden) { ToggleVisibility(); return; }
+            if (!PointerDrag.InProgress && motions.Count == 0) RecoverDisplayPlacement();
             if (hub.IsVisible) hub.RaiseWithoutFocus();
             foreach (var task in tasks)
                 if (task.Orb.IsVisible) task.Orb.RaiseWithoutFocus();
@@ -462,7 +929,61 @@ namespace GlassClicker
             if (status != null) status.RaiseWithoutFocus();
             if (settingsDialog != null) settingsDialog.RaiseWithoutFocus();
             if (profileBrowser != null) profileBrowser.RaiseWithoutFocus();
+            if (profileTaskWindow != null) profileTaskWindow.RaiseWithoutFocus();
+            if (taskGroupsWindow != null) taskGroupsWindow.RaiseWithoutFocus();
+            if (repeatSuggestion != null) repeatSuggestion.RaiseWithoutFocus();
             if (guide != null) guide.RaiseWithoutFocus();
+            if (diagnosticsWindow != null) diagnosticsWindow.RaiseWithoutFocus();
+        }
+
+        private void DesktopPropertyChanged(object sender, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == "WorkArea") DisplaySettingsChanged(sender, args);
+        }
+
+        private void DisplaySettingsChanged(object sender, EventArgs args)
+        {
+            if (app.Dispatcher.HasShutdownStarted) return;
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                if (disposed || exiting) return;
+                displayRecovery.Stop();
+                displayRecovery.Start();
+            }));
+        }
+
+        private void RecoverDisplayPlacement()
+        {
+            if (disposed || exiting) return;
+            var changed = false;
+            foreach (var window in app.Windows.OfType<GlassWindow>().Where(window => window.IsVisible && window != locator &&
+                !(window is RepeatPointPreview.PointMarker)))
+            {
+                var actionEditor = window as ActionEditor;
+                if (actionEditor != null) actionEditor.FitWorkingArea();
+                var history = window as DiagnosticsWindow;
+                if (history != null) history.FitWorkingArea();
+                var preview = window as ProfileTaskWindow;
+                if (preview != null) preview.FitWorkingArea();
+                if (!window.KeepOnScreen()) continue;
+                changed = true;
+                if (window == hub) RememberHubPosition();
+                else if (window == panel && panel.Task.EditorHome.HasValue) panel.Task.EditorHome = panel.Position;
+                else if (window == status && statusHome.HasValue) statusHome = status.Position;
+            }
+            foreach (var task in tasks)
+            {
+                var position = task.Orb.IsVisible ? task.Orb.Position :
+                    ClampAt(task.Home, task.Orb.Width, task.Orb.Height, task.Orb.Scale);
+                if (position.X == task.Home.X && position.Y == task.Home.Y) continue;
+                task.Home = position;
+                changed = true;
+            }
+            QueueOutlineLayout();
+            if (repeatSuggestion != null) repeatSuggestion.QueuePointRefresh();
+            if (!changed) return;
+            if (hidden) EnqueueLayoutSave();
+            else ScheduleLayoutSave();
         }
 
         private static IntPtr ForegroundFullscreen()
@@ -478,7 +999,7 @@ namespace GlassClicker
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(preferencePath));
-                File.WriteAllText(preferencePath, shortcut.Text);
+                LayoutFile.WriteTextAtomically(preferencePath, shortcut.Text);
                 ScheduleLayoutSave();
                 Report("已设置「" + shortcut.Text + "」。");
             }
@@ -492,36 +1013,53 @@ namespace GlassClicker
         private bool UseShortcut(Shortcut candidate)
         {
             if (candidate.Text == shortcut.Text && keyRegistered) return true;
-            ReleaseShortcut();
+            if (candidate.SameKeys(emergencyKey) || IsAssigned(candidate)) return false;
+            if (IsOverlayKey(candidate)) ReleaseOverlayKey();
+            ReleaseStartKey();
             keyRegistered = RegisterShortcut(candidate);
             if (keyRegistered) { shortcut = candidate; RegisterOverlayKey(); }
             else ResumeShortcut();
+            ArmHotkeyWatch();
             if (panel != null) panel.Refresh();
             return candidate.Text == shortcut.Text && keyRegistered;
         }
 
         private void ObserveForeground()
         {
+            var foreground = Windows.Root(Windows.CurrentForeground());
+            if (repeatSuggestion != null)
+                ObserveSuggestionForeground(foreground, RunEnd.PreviewForegroundChanged);
+            if (foregroundHook != IntPtr.Zero && foreground != lastOutputForeground)
+            {
+                var previous = lastOutputForeground;
+                lastOutputForeground = foreground;
+                if (outlines.Count != 0 || locator != null) QueueOutlineLayout();
+                foreach (var task in tasks) task.Worker.NotifyForeground(foreground, previous);
+                if (draftTrial != null) draftTrial.NotifyForeground(foreground, previous);
+                if (repeatTrial != null) repeatTrial.NotifyForeground(foreground, previous);
+            }
             if (locator != null && locator.IsVisible)
             {
-                var surface = Windows.Root(Windows.GetForegroundWindow());
-                if (Windows.Eligible(surface, true))
+                if (Windows.Eligible(foreground, true))
                 {
                     Windows.Rectangle previewBounds;
-                    Windows.Frame(surface, out previewBounds);
+                    Windows.Frame(foreground, out previewBounds);
                     locator.RaiseWithoutFocus();
                 }
             }
-            var current = Windows.ForegroundTarget();
-            if (current == IntPtr.Zero) return;
-            var switched = current != lastForeground;
-            if (switched)
-            {
-                lastForeground = current;
-                QueueOutlineLayout();
-            }
+            if (!Windows.Eligible(foreground)) return;
+            var switched = foreground != lastForeground;
+            if (switched) lastForeground = foreground;
             if (tracking != null && (switched || targetPicker == null || !targetPicker.Available))
-                SelectForeground(tracking, current);
+                SelectForeground(tracking, foreground);
+        }
+
+        private void ObserveSuggestionForeground(IntPtr foreground, RunEnd trialEnd)
+        {
+            var prompt = repeatSuggestion;
+            if (prompt == null) return;
+            prompt.ForegroundChanged(foreground);
+            if (prompt.IsTrial && prompt.TargetWindow != foreground) StopRepeatTrial(trialEnd);
         }
 
         private void SelectForeground(ClickTask task, IntPtr current)
@@ -537,19 +1075,28 @@ namespace GlassClicker
 
         private void SetTarget(ClickTask task, TargetBinding target)
         {
+            var changed = task.Target != target;
+            if (draftTask == task && changed)
+                StopDraftTrial(draftTrial, target == null ? RunEnd.Unbound : RunEnd.PreviewTargetChanged);
             task.Target = target;
-            if (task.Worker.SwitchWindow(target)) task.RunningTarget = target;
+            if (changed) UpdateGroupStarts();
+            if (task.Worker.SwitchWindow(target))
+            {
+                task.RunningTarget = target;
+                if (changed) UpdateTakeoverTarget(task);
+            }
             Arm(null);
+            QueueLabelRefresh();
             QueueOutlineLayout();
             ScheduleLayoutSave();
         }
 
         public void SetAction(ClickTask task, ActionSequence action)
         {
-            var label = action.Text;
-            if (task.Action == label) return;
-            task.Action = label;
+            if (task.Action == action.Source) return;
+            task.InstallAction(action);
             task.Worker.SwitchAction(action);
+            QueueLabelRefresh();
             ScheduleLayoutSave();
         }
 
@@ -582,6 +1129,27 @@ namespace GlassClicker
             else ChooseWindow(task);
         }
 
+        public void SelectWindowFromList(ClickTask task, TargetBinding target)
+        {
+            if (!tasks.Contains(task)) return;
+            if (tracking == task) Arm(null);
+            var former = task.Target;
+            var window = target.Window;
+            if (window == IntPtr.Zero) return;
+            if (former == null || former.Window != window) SetTarget(task, target);
+            Report("已绑定 " + target.Name);
+        }
+
+        public void UnbindTarget(ClickTask task)
+        {
+            if (!tasks.Contains(task) || task.Target == null) return;
+            task.Worker.Stop(RunEnd.Unbound);
+            if (tracking == task) Arm(null);
+            if (locatorTask == task) CloseLocator();
+            SetTarget(task, null);
+            Report("已解除窗口绑定");
+        }
+
         public void ChooseWindow(ClickTask task)
         {
             var prior = task.Target;
@@ -606,22 +1174,32 @@ namespace GlassClicker
             Report(targetPicker.Available ? "点一下或切到要控制的窗口" : "切到要控制的窗口");
         }
 
-        private ClickTask MakeTask(SavedJob saved, int index, int? color = null)
+        private ClickTask MakeTask(SavedJob saved, int index, int? color = null, bool useSavedPosition = true)
         {
-            var task = new ClickTask { Home = index == 0 ? hubHome : NewHome(index), Color = color ?? index };
+            var task = new ClickTask { Home = index == 0 ? hubHome : NewHome(index), Color = color ?? index,
+                JournalId = ++journalTaskSequence };
             if (saved != null)
             {
-                task.Color = saved.Color;
-                task.Home = ClampAt(new ScreenPoint(saved.Left, saved.Top), 160, 118, hub.Scale);
-                if (saved.EditorLeft.HasValue && saved.EditorTop.HasValue)
+                task.Color = color ?? saved.Color;
+                if (useSavedPosition) task.Home = ClampAt(new ScreenPoint(saved.Left, saved.Top), 160, 118, hub.Scale);
+                if (useSavedPosition && saved.EditorLeft.HasValue && saved.EditorTop.HasValue)
                     task.EditorHome = new ScreenPoint(saved.EditorLeft.Value, saved.EditorTop.Value);
-                task.Action = saved.Action;
+                if (saved.CompiledAction != null && saved.CompiledAction.Source == saved.Action) task.InstallAction(saved.CompiledAction);
+                else task.Action = saved.Action;
+                task.Name = saved.Name;
+                task.SkipGroupStart = saved.SkipGroupStart;
+                task.GroupName = saved.GroupName;
                 task.Interval = RepeatTiming.Store(saved.Interval);
                 task.Delay = saved.Delay.ToString(CultureInfo.InvariantCulture);
                 task.Hold = saved.Hold.ToString(CultureInfo.InvariantCulture);
                 task.ContinuousHold = saved.ContinuousHold;
                 task.IntervalVariation = saved.IntervalVariation;
                 task.RunSeconds = saved.RunSeconds;
+                task.ForegroundOnly = saved.ForegroundOnly;
+                task.LostWindowSeconds = saved.LostWindowSeconds;
+                task.IdleSeconds = saved.IdleSeconds;
+                task.Hotkey = saved.ReadHotkey();
+                task.HotkeyMode = saved.HotkeyMode;
                 task.Count = saved.Count.ToString(CultureInfo.InvariantCulture);
                 task.Infinite = saved.Infinite;
                 task.Target = TargetBinding.Restore(saved.Target);
@@ -649,6 +1227,18 @@ namespace GlassClicker
 
         public void AddTask()
         {
+            AddTaskCopy(null);
+        }
+
+        private void DuplicateTask(ClickTask task)
+        {
+            if (!tasks.Contains(task)) return;
+            try { AddTaskCopy(task.Snapshot(false)); }
+            catch (FormatException error) { Report(error.Message, true); }
+        }
+
+        private void AddTaskCopy(SavedJob copy)
+        {
             if (tasks.Count >= LayoutFile.MaxJobs) { Report("最多可同时配置 12 枚连点。", true); return; }
             FinishPacking();
             var wasCollected = Collected;
@@ -662,13 +1252,45 @@ namespace GlassClicker
             var color = Enumerable.Range(0, LayoutFile.MaxJobs).Where(i => tasks.All(task => task.Color != i))
                 .OrderBy(i => removedTask != null && i == removedTask.Color).First();
             if (removedTask != null && color == removedTask.Color) ForgetRemoval();
-            var next = MakeTask(null, tasks.Count, color);
+            if (copy != null)
+            {
+                var home = NewHome(tasks.Count);
+                copy.Color = color;
+                copy.Left = home.X;
+                copy.Top = home.Y;
+                copy.EditorLeft = copy.EditorTop = null;
+                copy.Hotkey = null;
+                copy.Name = JobName.Copy(copy.Name);
+            }
+            var next = MakeTask(copy, tasks.Count, color);
             expanded = tasks.Count > 1 && !wasCollected;
             if (wasCollected) ShowOrbs();
             else hub.Hide();
             ShowEditor(next);
             mergeAfterEditor = expanded ? next : null;
             RememberCurrentLayout();
+            if (copy != null) Report("已复制连点设置");
+        }
+
+        private void MoveTask(ClickTask task, int offset)
+        {
+            var index = tasks.IndexOf(task);
+            var destination = index + offset;
+            if (index < 0 || destination < 0 || destination >= tasks.Count) return;
+            FinishPacking();
+            tasks.RemoveAt(index);
+            tasks.Insert(destination, task);
+            if (hub.IsVisible) hub.SetProcesses(tasks.Select(item => item.Color).ToArray());
+            if (status != null)
+            {
+                var anchor = statusAnchor ?? hub;
+                var position = status.Position;
+                CloseStatus();
+                OpenStatus(anchor, position);
+            }
+            Touch();
+            RefreshLabels();
+            ScheduleLayoutSave();
         }
 
         private ScreenPoint NewHome(int index)
@@ -689,12 +1311,25 @@ namespace GlassClicker
         private ContextMenu OrbMenu(ClickTask task)
         {
             var menu = new QuickMenu();
+            var controls = default(RunControls);
             var output = menu.Add("输出进程", "M2 3 H12 M2 7 H12 M2 11 H12", () =>
             { if (tasks.Count == 0) AddTask(); else ToggleStatus(task == null ? hub : task.Orb); });
             var gather = menu.Add("收纳悬浮球", "M2 3 L7 7 L12 3 M2 7 L7 11 L12 7", Collapse);
-            var pauseItem = task == null ? null : menu.Add("暂停这枚", "M5 2 V12 M9 2 V12", () => ToggleOne(task));
+            var pauseItem = task == null ? null : menu.Add("暂停这枚", "M5 2 V12 M9 2 V12",
+                () => RefreshAfterRunControl(task.Worker.ApplyPause(controls)));
+            var roundStop = task == null ? null : menu.Add("本轮后停", "M2 3 H9 M2 7 H9 M3 11 H7 M10 9 L12 11 L10 13",
+                () => RefreshAfterRunControl(task.Worker.ApplyRoundStop(controls)));
             var stop = menu.Add(task == null ? "停止全部" : "停止这枚", "M3 3 H11 V11 H3 Z",
-                () => { if (task == null) StopAll(); else StopOne(task); });
+                () => { if (task == null) StopAll(); else RefreshAfterRunControl(task.Worker.ApplyStop(controls)); });
+            var takeover = menu.Add("返回接手卡片", TakeoverGlyph, () => ShowTakeoverStatus(task));
+            MenuItem duplicate = null, up = null, down = null, trial = null;
+            if (task != null)
+            {
+                duplicate = menu.Add("复制这枚", "M2 2 H9 V9 H2 Z M5 11 H11 V5", () => DuplicateTask(task));
+                trial = menu.Add("立即试跑一轮", "M4 2 L12 7 L4 12 Z", () => StartTrial(task));
+                up = menu.Add("往前排", "M3 8 L7 4 L11 8", () => MoveTask(task, -1));
+                down = menu.Add("往后排", "M3 5 L7 9 L11 5", () => MoveTask(task, 1));
+            }
             menu.Separate();
             menu.Add("隐藏悬浮界面", "M1 7 Q7 1 13 7 Q7 13 1 7 M2 12 L12 2", ToggleVisibility);
             if (task != null) menu.Add("删除这枚", "M2 3 H12 M5 3 V1 H9 V3 M4 5 L5 12 H9 L10 5", () => RemoveTask(task), true);
@@ -702,24 +1337,47 @@ namespace GlassClicker
             {
                 Touch();
                 output.Header = tasks.Count == 0 ? "添加一枚连点" : "输出进程";
-                stop.IsEnabled = task == null ? HasRunningJobs : task.Worker.State.HasSession;
+                controls = task == null ? default(RunControls) : task.Worker.ReadControls();
+                stop.IsEnabled = task == null ? HasRunningJobs || PendingGroupStarts != 0 : controls.Available;
+                takeover.Visibility = HiddenTakeover(task) != null ? Visibility.Visible : Visibility.Collapsed;
                 if (task != null)
                 {
                     var state = task.Worker.State;
-                    var canResume = state.Phase == RunPhase.Paused && !state.PausedForEditing;
-                    pauseItem.Header = state.PausedForEditing ? "保持暂停" : canResume ? "继续这枚" : "暂停这枚";
+                    var canResume = controls.ManuallyPaused;
+                    pauseItem.Header = controls.AutomaticallyPaused ? "保持暂停" : canResume ? "继续这枚" : "暂停这枚";
                     ((System.Windows.Shapes.Path)pauseItem.Icon).Data = Geometry.Parse(canResume ? "M4 2 L12 7 L4 12 Z" : "M5 2 V12 M9 2 V12");
-                    pauseItem.Visibility = task.Worker.State.HasSession ? Visibility.Visible : Visibility.Collapsed;
+                    pauseItem.Visibility = state.HasSession ? Visibility.Visible : Visibility.Collapsed;
+                    pauseItem.IsEnabled = controls.Available;
+                    var cancel = controls.RoundStop == RoundStopAction.Cancel;
+                    roundStop.Header = cancel ? "撤销本轮后停" : "本轮后停";
+                    ((System.Windows.Shapes.Path)roundStop.Icon).Data = Geometry.Parse(cancel
+                        ? "M5 3 L2 6 L5 9 M2 6 H9 A3 3 0 0 1 9 12 H7" : "M2 3 H9 M2 7 H9 M3 11 H7 M10 9 L12 11 L10 13");
+                    roundStop.IsEnabled = controls.RoundStop != RoundStopAction.None;
+                    roundStop.Visibility = roundStop.IsEnabled ? Visibility.Visible : Visibility.Collapsed;
+                    duplicate.IsEnabled = tasks.Count < LayoutFile.MaxJobs;
+                    trial.IsEnabled = !state.HasSession && task.Target != null;
+                    var index = tasks.IndexOf(task);
+                    up.Visibility = index > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    down.Visibility = index >= 0 && index < tasks.Count - 1 ? Visibility.Visible : Visibility.Collapsed;
                 }
                 gather.Visibility = expanded && tasks.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
             };
             return menu;
         }
 
+        private void RefreshAfterRunControl(bool applied)
+        {
+            if (!applied) return;
+            UiSounds.Click();
+            RefreshLabels();
+            QueueOutlineLayout();
+        }
+
         public void RemoveTask(ClickTask task)
         {
             var originalIndex = tasks.IndexOf(task);
             if (originalIndex < 0) return;
+            if (draftTask == task) StopDraftTrial(draftTrial, RunEnd.TaskRemoved);
             ForgetRemoval();
             Touch();
             FinishPacking();
@@ -728,10 +1386,13 @@ namespace GlassClicker
                 statusPosition ?? task.Home;
             if (task.Worker.State.HasSession)
             {
-                task.Worker.Stop();
+                task.Worker.Stop(RunEnd.TaskRemoved);
                 retiring.Add(task.Worker);
             }
             tasks.RemoveAt(originalIndex);
+            UpdateGroupStarts();
+            ReleaseTaskShortcut(task);
+            ArmHotkeyWatch();
             if (tracking == task) Arm(null);
             if (panel != null && panel.Task == task) CloseEditor(true);
             if (mergeAfterEditor == task) mergeAfterEditor = null;
@@ -754,15 +1415,20 @@ namespace GlassClicker
             var toast = new GlassWindow("连点器 · 撤销删除", width, 52, false);
             var card = Glass.Card(new Thickness(13, 5, 11, 5), 15);
             var grid = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), GridLength.Auto);
-            Glass.On(grid, Glass.Text("已删除 " + ShortAction(removedTask.Action), 11, Glass.Ink, true), 0, 0);
+            Glass.On(grid, Glass.Text("已删除 " + removedTask.ActionLabel, 11, Glass.Ink, true), 0, 0);
             var undo = Glass.Button("撤销");
             undo.Height = 28;
             undo.Click += (sender, args) => UndoRemoval();
             Glass.On(grid, undo, 0, 1);
             card.Child = grid;
             toast.Content = card;
-            undoUntil = clock.ElapsedMilliseconds + 7500;
+            undoUntil = clock.ElapsedMilliseconds + (long)undoTimer.Interval.TotalMilliseconds;
             undoToast = toast;
+            toast.MouseLeave += (sender, args) =>
+            {
+                if (undoToast == toast && clock.ElapsedMilliseconds >= undoUntil) ForgetRemoval();
+            };
+            undoTimer.Start();
             MoveUndo(position);
             Glass.Animate(card, true);
         }
@@ -809,6 +1475,8 @@ namespace GlassClicker
             FinishPacking();
             var statusPosition = status != null ? (ScreenPoint?)status.Position : null;
             tasks.Insert(Math.Min(removedIndex, tasks.Count), task);
+            if (!keySuspended) RegisterExtraShortcuts();
+            ArmHotkeyWatch();
             retiring.Remove(task.Worker);
             if (statusPosition.HasValue && Collected)
             {
@@ -826,7 +1494,10 @@ namespace GlassClicker
 
         private void ForgetRemoval()
         {
-            if (undoToast != null) { undoToast.Close(); undoToast = null; }
+            undoTimer.Stop();
+            var toast = undoToast;
+            undoToast = null;
+            if (toast != null) toast.Close();
             if (removedTask != null) { removedTask.Orb.Close(); removedTask = null; }
         }
 
@@ -971,6 +1642,11 @@ namespace GlassClicker
 
         private void ShowEditor(ClickTask task, ScreenPoint? restoredPosition = null)
         {
+            OpenEditor(task, restoredPosition, autoRecognize: true);
+        }
+
+        private void OpenEditor(ClickTask task, ScreenPoint? restoredPosition, bool autoRecognize)
+        {
             if (hidden || !tasks.Contains(task)) return;
             if (packing)
             {
@@ -988,7 +1664,7 @@ namespace GlassClicker
             var collected = Collected;
             var anchor = collected ? hub : task.Orb;
             var anchorPosition = anchor.IsVisible ? anchor.Position : collected ? HubPosition() : task.Home;
-            var recognized = task.Target == null && !restoredPosition.HasValue
+            var recognized = autoRecognize && task.Target == null && !restoredPosition.HasValue
                 ? TargetBinding.Create(Windows.RecognizeGameWindow(Windows.ForegroundTarget())) : null;
             if (recognized != null) SetTarget(task, recognized);
             var previous = panel == null ? null : panel.Task;
@@ -1033,7 +1709,9 @@ namespace GlassClicker
         {
             CloseLocator();
             if (panel == null) return;
-            var old = panel; panel = null;
+            var old = panel;
+            old.CaptureChildViews();
+            panel = null;
             QueueEditingPause();
             OverlayInput.End(old, true);
             if (settingsDialog != null && settingsDialog.Owner == old) settingsDialog.Close();
@@ -1212,16 +1890,85 @@ namespace GlassClicker
 
         public void StartOne(ClickTask task)
         {
-            if (!task.Worker.State.HasSession) Start(new[] { task });
+            if (task.Worker.State.HasSession) return;
+            StartJobs(new[] { task }, false);
+        }
+
+        public void StartTrial(ClickTask task)
+        {
+            if (!tasks.Contains(task) || task.Worker.State.HasSession) return;
+            StartJobs(new[] { task }, true, source: RunSource.OneShot);
+        }
+
+        public RepeatWorker StartDraftTrial(ClickTask task, ActionSequence sequence)
+        {
+            if (disposed || exiting || !tasks.Contains(task)) throw new FormatException("这枚任务已关闭。");
+            if (inactiveSystem != SystemInactivity.None) throw new FormatException("Windows 会话暂停了输出。");
+            if (draftTrial != null && draftTrial.State.HasSession || repeatTrial != null && repeatTrial.State.HasSession ||
+                retiring.Any(pending => pending.State.HasSession))
+                throw new FormatException("上一轮输出正在结束。");
+            var target = task.Target;
+            var current = target == null ? null : target.Resolve();
+            if (current == null) throw new FormatException("请先绑定可用的目标窗口。");
+            if (task.Worker.State.HasSession || tasks.Any(item => item.Worker.State.HasSession &&
+                item.OutputTarget != null && item.OutputTarget.Window == current.Window))
+                throw new FormatException("该窗口已有任务输出。");
+            var job = task.Snapshot(true);
+            var worker = new RepeatWorker();
+            var record = runJournal.Create(task.JournalId, task.Name, profileName, RunSource.Draft, job.Interval, 0, 1, worker);
+            if (!worker.Start(target, sequence, (double)job.Interval, 0, 1, Stopwatch.GetTimestamp(), job.Hold,
+                runSeconds: job.RunSeconds, foregroundOnly: job.ForegroundOnly, lostWindowSeconds: job.LostWindowSeconds,
+                idleSeconds: job.IdleSeconds, onCompleted: record.Finish, foregroundNotifications: foregroundHook != IntPtr.Zero))
+                throw new FormatException("无法开始试跑。");
+            runJournal.Track(record);
+            draftTrial = worker;
+            draftTask = task;
+            return worker;
+        }
+
+        public void StopDraftTrial(RepeatWorker worker, RunEnd reason = RunEnd.Manual)
+        {
+            if (worker == null || worker != draftTrial) return;
+            draftTrial = null;
+            draftTask = null;
+            worker.Stop(reason);
+            if (worker.State.HasSession) retiring.Add(worker);
+        }
+
+        public void ScheduleStart(ClickTask task, GlassWindow owner)
+        {
+            if (!tasks.Contains(task) || task.Worker.State.HasSession || task.Target == null) return;
+            var dialog = new StartTimeDialog(owner);
+            SuspendShortcut();
+            try
+            {
+                using (new ForegroundReturn()) if (dialog.ShowDialog() != true) return;
+            }
+            finally { ResumeShortcut(); }
+            var milliseconds = Math.Max(0, Math.Ceiling((dialog.When - DateTimeOffset.Now).TotalMilliseconds));
+            if (milliseconds > RepeatTiming.MaximumDelay) { Report("预约时间超出未来 48 小时。", true); return; }
+            StartJobs(new[] { task }, false, delayOverride: (int)milliseconds, source: RunSource.Scheduled, scheduledFor: dialog.When);
+        }
+
+        private void StartBoundTasks()
+        {
+            var ready = tasks.Where(task => !task.SkipGroupStart && !task.Worker.State.HasSession &&
+                task.Target != null && task.Target.Window != IntPtr.Zero).ToArray();
+            if (ready.Length > 0) StartJobs(ready, false, source: RunSource.Group);
         }
 
         public void ToggleOne(ClickTask task)
+        {
+            ToggleTask(task, RunSource.Task);
+        }
+
+        private void ToggleTask(ClickTask task, RunSource source)
         {
             if (!tasks.Contains(task)) return;
             UiSounds.Click();
             Touch();
             if (task.Worker.State.HasSession) task.Worker.TogglePause();
-            else StartOne(task);
+            else StartJobs(new[] { task }, false, source: source);
             RefreshLabels();
             QueueOutlineLayout();
         }
@@ -1242,62 +1989,226 @@ namespace GlassClicker
             Touch();
             if (Running)
             {
-                foreach (var task in tasks.Where(CountsAsGroupOutput)) task.Worker.Stop();
+                CancelGroupStarts();
+                foreach (var task in tasks.Where(CountsAsGroupOutput)) task.Worker.Stop(RunEnd.Group);
             }
             else
             {
-                var idle = tasks.Where(item => !item.Worker.State.HasSession).ToArray();
-                if (idle.Length > 0) Start(idle);
+                var idle = tasks.Where(item => !item.SkipGroupStart && !item.Worker.State.HasSession).ToArray();
+                if (idle.Length > 0) StartJobs(idle, false, source: RunSource.Group);
             }
             RefreshLabels();
         }
 
-        private void StopAll()
+        private void StopAll(RunEnd reason = RunEnd.Group)
         {
-            foreach (var task in tasks) task.Worker.Stop();
+            repeatSuggestionsPausedUntil = clock.ElapsedMilliseconds + 15000;
+            if (repeatClickWatch != null) repeatClickWatch.ResetRepeatObservation();
+            CancelGroupStarts();
+            ClearRecentRepeats();
+            if (repeatSuggestion != null && repeatSuggestion.AwaitingChoice) repeatSuggestion.Close();
+            StopDraftTrial(draftTrial, reason);
+            StopRepeatTrial(reason);
+            foreach (var task in tasks) task.Worker.Stop(reason);
+            foreach (var worker in retiring) worker.Stop(reason);
         }
 
-        private void Start(ClickTask[] batch)
+        private bool ResumeOrPauseAvailable(bool resume)
         {
+            return tasks.Any(task =>
+            {
+                var state = task.Worker.State;
+                return resume ? state.Phase == RunPhase.Paused && !state.PausedForEditing && !state.PausedForSystem : state.Running;
+            });
+        }
+
+        private void PauseGroup(bool value)
+        {
+            foreach (var task in tasks) task.Worker.SetManualPause(value);
+            RefreshLabels();
+            QueueOutlineLayout();
+        }
+
+        internal IReadOnlyList<ClickTask> GroupTasks { get { return tasks; } }
+        internal bool FloatingInterfaceHidden { get { return hidden; } }
+        internal bool CanStartTaskGroup
+        {
+            get
+            {
+                return !exiting && !disposed && tracking == null && !drawingLocator &&
+                    inactiveSystem == SystemInactivity.None && (draftTrial == null || !draftTrial.State.HasSession) &&
+                    (repeatTrial == null || !repeatTrial.State.HasSession) && !retiring.Any(worker => worker.State.HasSession);
+            }
+        }
+
+        internal static bool InGroup(ClickTask task, string group)
+        {
+            return group != null && String.Equals(task.GroupName, group, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static bool ReadyForGroup(ClickTask task, RunState state)
+        {
+            return !state.HasSession && task.Target != null && task.Target.Window != IntPtr.Zero;
+        }
+
+        internal string ApplyTaskGroup(string existing, string draft, ICollection<ClickTask> members)
+        {
+            var name = JobName.Normalize(draft, "分组名");
+            if (name == null) throw new FormatException("请输入分组名。");
+            if (members.Count == 0) throw new FormatException("请至少选择一枚任务。");
+            if (members.Any(task => !tasks.Contains(task)) || existing != null && !tasks.Any(task => InGroup(task, existing)))
+                throw new FormatException("任务列表已变化，请返回后重新选择。");
+            if (tasks.Any(task => InGroup(task, name) && !InGroup(task, existing)))
+                throw new FormatException("已有同名分组。");
+            foreach (var task in tasks)
+            {
+                if (members.Contains(task)) task.GroupName = name;
+                else if (InGroup(task, existing)) task.GroupName = null;
+            }
+            if (removedTask != null && InGroup(removedTask, existing)) removedTask.GroupName = name;
+            UpdateGroupStarts(existing, name);
+            RememberCurrentLayout();
+            return name;
+        }
+
+        internal void DissolveTaskGroup(string name)
+        {
+            foreach (var task in tasks)
+                if (InGroup(task, name)) task.GroupName = null;
+            if (removedTask != null && InGroup(removedTask, name)) removedTask.GroupName = null;
+            CancelGroupStart(name);
+            if (name != null) groupScheduleNotes.Remove(name);
+            RememberCurrentLayout();
+        }
+
+        internal int StartTaskGroup(string name, out string failure)
+        {
+            failure = null;
+            if (!CanStartTaskGroup)
+            {
+                failure = "当前无法启动，请先结束试跑、选窗或等待输出恢复。";
+                return 0;
+            }
+            var batch = tasks.Where(task => InGroup(task, name) && ReadyForGroup(task, task.Worker.State)).ToArray();
+            if (batch.Length == 0)
+            {
+                failure = "组内暂无已绑定的空闲任务。";
+                return 0;
+            }
+            string rejected = null;
+            var started = StartJobs(batch, false, source: RunSource.NamedGroup, groupName: name, failed: error => rejected = error);
+            if (started > 0) CancelGroupStart(name, "");
+            failure = rejected;
+            return started;
+        }
+
+        internal void PauseTaskGroup(string name, bool pause)
+        {
+            foreach (var task in tasks)
+                if (InGroup(task, name)) task.Worker.SetManualPause(pause);
+            RefreshLabels();
+            QueueOutlineLayout();
+        }
+
+        internal void StopTaskGroup(string name)
+        {
+            CancelGroupStart(name);
+            foreach (var task in tasks)
+                if (InGroup(task, name)) task.Worker.Stop(RunEnd.NamedGroupStopped);
+            RefreshLabels();
+            QueueOutlineLayout();
+        }
+
+        internal int ApplyGroupRoundStop(string name, RoundStopAction action)
+        {
+            if (action == RoundStopAction.None) return 0;
+            var runs = tasks.Where(task => InGroup(task, name) && task.Worker.State.HasSession)
+                .Select(task => new { Worker = task.Worker, Controls = task.Worker.ReadControls() }).ToArray();
+            if (action == RoundStopAction.Request && runs.Any(run =>
+                run.Controls.Available && run.Controls.RoundStop == RoundStopAction.None)) return 0;
+            var applied = 0;
+            foreach (var run in runs)
+                if (run.Controls.RoundStop == action && run.Worker.ApplyRoundStop(run.Controls)) applied++;
+            if (applied != 0 && action == RoundStopAction.Request) CancelGroupStart(name);
+            RefreshAfterRunControl(applied != 0);
+            return applied;
+        }
+
+        private int StartJobs(ClickTask[] batch, bool trial, Shortcut trigger = null, int? delayOverride = null,
+            RunSource source = RunSource.Task, Action<RunDiagnostics> onEnd = null, string groupName = null, Action<string> failed = null,
+            DateTimeOffset? scheduledFor = null, IReadOnlyDictionary<ClickTask, TargetBinding> originalTargets = null)
+        {
+            if (batch.Length == 0) return 0;
+            StopDraftTrial(draftTrial, RunEnd.PreviewReplaced);
+            StopRepeatTrial(RunEnd.PreviewReplaced);
             if (retiring.Any(worker => worker.State.HasSession))
             {
-                Report("正在结束上一组输出，请稍候。", true);
-                return;
+                const string message = "正在结束上一组输出，请稍候。";
+                if (failed != null) failed(message);
+                else Report(message, true);
+                return 0;
             }
             ObserveForeground();
             var choices = new SavedJob[batch.Length];
             for (var i = 0; i < batch.Length; i++)
             {
                 var task = batch[i];
-                if (task.Target != null && task.Target.Resolve() == null)
+                var target = originalTargets == null ? task.Target : originalTargets[task];
+                if (target != null && target.Resolve() == null)
                 {
+                    if (failed != null)
+                    {
+                        failed(task.DisplayName + " 的目标已离线。");
+                        return 0;
+                    }
                     ShowOrbs();
                     ShowEditor(task);
                     ChooseWindow(task);
                     if (task.Target.Window == IntPtr.Zero) Report("原目标窗口已关闭，点要控制的窗口或拖动准星。", true);
-                    return;
+                    return 0;
                 }
                 try { choices[i] = batch[i].Snapshot(true); }
                 catch (FormatException error)
                 {
+                    if (failed != null)
+                    {
+                        failed(task.DisplayName + " · " + error.Message);
+                        return 0;
+                    }
                     ShowOrbs();
                     ShowEditor(batch[i]);
                     Report(error.Message, true);
-                    return;
+                    return 0;
                 }
             }
             Arm(null);
             var origin = Stopwatch.GetTimestamp();
+            var started = 0;
             for (var i = 0; i < batch.Length; i++)
             {
                 var job = choices[i];
                 var task = batch[i];
-                if (task.Worker.Start(task.Target, ActionSequence.Parse(job.Action), (double)job.Interval, job.Delay,
-                    job.Infinite ? 0 : job.Count, origin, job.Hold, job.ContinuousHold, job.IntervalVariation, job.RunSeconds, ShouldPauseForEditing(task)))
-                    task.RunningTarget = task.Target;
+                var target = originalTargets == null ? task.Target : originalTargets[task];
+                var delay = trial ? 0 : delayOverride ?? job.Delay;
+                var limit = trial ? 1 : job.Infinite ? 0 : job.Count;
+                var record = runJournal.Create(task.JournalId, task.Name, profileName, source, job.Interval, delay, limit,
+                    task.Worker, groupName, scheduledFor);
+                Action<RunDiagnostics> completed = record.Finish;
+                if (onEnd != null) completed += onEnd;
+                if (task.Worker.Start(target, task.ParsedAction, (double)job.Interval, delay, limit, origin, job.Hold, !trial && job.ContinuousHold,
+                    job.IntervalVariation, job.RunSeconds,
+                    ShouldPauseForEditing(task), job.ForegroundOnly, job.LostWindowSeconds, inactiveSystem != SystemInactivity.None,
+                    job.IdleSeconds, trigger, completed, pointerHandback: source == RunSource.Suggestion,
+                    foregroundNotifications: foregroundHook != IntPtr.Zero))
+                {
+                    task.RunningTarget = target;
+                    runJournal.Track(record);
+                    started++;
+                }
             }
             QueueOutlineLayout();
             RefreshLabels();
+            return started;
         }
 
         private bool ShouldPauseForEditing(ClickTask task)
@@ -1305,7 +2216,7 @@ namespace GlassClicker
             if (!PauseOthersWhileEditing || hidden || exiting || disposed) return false;
             if (drawingLocator && locatorTask != null) return locatorTask != task;
             if (panel != null) return panel.Task != task;
-            return settingsDialog != null || profileBrowser != null;
+            return settingsDialog != null;
         }
 
         private void UpdateEditingPause()
@@ -1344,15 +2255,15 @@ namespace GlassClicker
             status.ProtectFocus(true);
             status.FullscreenOverlay = fullscreen != IntPtr.Zero;
             var card = Glass.Card(new Thickness(13, 10, 13, 11));
-            statusEdge = new EdgeLight(tasks.Select(item => Palette.Get(item.Color).Rim).ToArray());
-            card.BorderBrush = statusEdge.Brush;
             card.BorderThickness = new Thickness(1.6);
             var contents = new Grid();
             contents.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             contents.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             contents.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             var heading = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), new GridLength(28), new GridLength(5),
-                new GridLength(28), new GridLength(8), new GridLength(30), new GridLength(5), new GridLength(30));
+                new GridLength(28), new GridLength(5), new GridLength(28), new GridLength(5), new GridLength(28),
+                new GridLength(8), new GridLength(30),
+                new GridLength(5), new GridLength(30));
             heading.Background = Brushes.Transparent;
             Glass.On(heading, Glass.Text("输出进程", 17, Glass.Ink, true), 0, 0);
             status.DragBy(heading, point => { statusHome = point; Touch(); ScheduleLayoutSave(); });
@@ -1366,56 +2277,28 @@ namespace GlassClicker
             var configs = Glass.IconButton("M1 4 H5 L6.5 6 H13 V11.5 H1 Z M1 4 V2.5 H6 L7.5 4 H12 V6", "打开配置");
             configs.Click += (sender, args) => { if (status != null) OpenConfiguration(status); };
             Glass.On(heading, configs, 0, 3);
+            var history = Glass.IconButton("M2 2 H12 V12 H2 Z M4 8 L6 6 L8 9 L10 4", "运行记录");
+            history.Click += (sender, args) => { if (status != null) ShowDiagnostics(status); };
+            Glass.On(heading, history, 0, 5);
+            var namedGroups = Glass.IconButton(TaskGroupsWindow.Glyph, "任务分组");
+            namedGroups.Click += (sender, args) => { if (status != null) ShowTaskGroups(status); };
+            Glass.On(heading, namedGroups, 0, 7);
             var add = Glass.Button("＋"); add.FontSize = 16; add.Padding = new Thickness(0); Glass.Hint(add, "添加一枚连点");
             AutomationProperties.SetName(add, "添加一枚连点");
             add.IsEnabled = count < LayoutFile.MaxJobs;
             add.Click += (sender, args) => AddTask();
-            Glass.On(heading, add, 0, 5);
+            Glass.On(heading, add, 0, 9);
             var dismiss = Glass.Button("−"); dismiss.Height = 28; dismiss.FontSize = 18; dismiss.Padding = new Thickness(0);
             Glass.Hint(dismiss, "收起到浮球，连点继续");
             AutomationProperties.SetName(dismiss, "收纳悬浮球");
             dismiss.Click += (sender, args) => Collapse();
-            Glass.On(heading, dismiss, 0, 7); Glass.On(contents, heading, 0, 0);
-            var rows = new StackPanel { Margin = new Thickness(0, 5, 0, 2) };
-            foreach (var task in tasks)
-            {
-                var palette = Palette.Get(task.Color);
-                var row = Glass.Tile("#F3F4F6", 11, new Thickness(2, 1, 5, 1));
-                row.Margin = new Thickness(0, 0, 0, 5); row.Height = 46;
-                var rowLayout = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), new GridLength(4), GridLength.Auto,
-                    new GridLength(4), GridLength.Auto);
-                var edit = Glass.Button("", Brushes.Transparent);
-                Glass.Hint(edit, "展开这枚连点的设置"); edit.Padding = new Thickness(8, 2, 7, 2);
-                edit.Height = Double.NaN;
-                edit.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-                edit.Click += (sender, args) => ShowEditor(task);
-                var editLayout = TaskPanel.Columns(new GridLength(13), new GridLength(1, GridUnitType.Star), new GridLength(16));
-                var dot = new Border { Background = palette.Marker, Width = 7, Height = 7,
-                    CornerRadius = new CornerRadius(4), HorizontalAlignment = HorizontalAlignment.Left };
-                Glass.On(editLayout, dot, 0, 0);
-                var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-                var summary = Glass.Text("", 11.5, Glass.Ink, true); summary.TextTrimming = TextTrimming.CharacterEllipsis;
-                var target = Glass.Text(task.TargetName, 10, Glass.Muted); target.TextTrimming = TextTrimming.CharacterEllipsis;
-                info.Children.Add(summary); info.Children.Add(target); Glass.On(editLayout, info, 0, 1);
-                Glass.On(editLayout, Glass.Text("›", 19, Glass.Muted), 0, 2);
-                edit.Content = editLayout;
-                Glass.On(rowLayout, edit, 0, 0);
-                var toggle = Glass.Button("开始", Glass.White);
-                toggle.Height = 29; toggle.MinWidth = 53; toggle.FontSize = 11;
-                toggle.Click += (sender, args) =>
-                {
-                    if (task.Target == null && !task.Worker.State.HasSession) { ShowEditor(task); if (task.Target == null) ChooseWindow(task); }
-                    else ToggleOne(task);
-                };
-                processRows.Add(task, new ProcessRow { Summary = summary, Target = target, Edit = edit, Toggle = toggle });
-                Glass.On(rowLayout, toggle, 0, 2);
-                var remove = Glass.DeleteButton(Glass.White);
-                remove.Click += (sender, args) => RemoveTask(task);
-                Glass.On(rowLayout, remove, 0, 4);
-                row.Child = rowLayout; rows.Children.Add(row);
-            }
+            Glass.On(heading, dismiss, 0, 11); Glass.On(contents, heading, 0, 0);
+            statusRows = new StackPanel { Margin = new Thickness(0, 5, 0, 2) };
+            statusCard = card;
+            statusAdd = add;
             Glass.On(contents, new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = rows }, 1, 0);
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = statusRows }, 1, 0);
+            SyncStatusTasks();
             statusStart = Glass.Button("开始全部", Glass.Primary, Brushes.White); statusStart.Height = 30;
             statusStart.Click += (sender, args) => ToggleAll();
             Glass.On(contents, statusStart, 2, 0);
@@ -1433,6 +2316,72 @@ namespace GlassClicker
             RefreshLabels();
         }
 
+        private ProcessRow CreateStatusRow(ClickTask task)
+        {
+            var palette = Palette.Get(task.Color);
+            var row = Glass.Tile("#F3F4F6", 11, new Thickness(2, 1, 5, 1));
+            row.Margin = new Thickness(0, 0, 0, 5); row.Height = 46;
+            var rowLayout = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), new GridLength(4), GridLength.Auto,
+                new GridLength(4), GridLength.Auto);
+            var edit = Glass.Button("", Brushes.Transparent);
+            Glass.Hint(edit, "展开这枚连点的设置"); edit.Padding = new Thickness(8, 2, 7, 2);
+            edit.Height = Double.NaN;
+            edit.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            edit.Click += (sender, args) => ShowEditor(task);
+            var editLayout = TaskPanel.Columns(new GridLength(13), new GridLength(1, GridUnitType.Star), new GridLength(16));
+            var dot = new Border { Background = palette.Marker, Width = 7, Height = 7,
+                CornerRadius = new CornerRadius(4), HorizontalAlignment = HorizontalAlignment.Left };
+            Glass.On(editLayout, dot, 0, 0);
+            var info = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            var summary = Glass.Text("", 11.5, Glass.Ink, true); summary.TextTrimming = TextTrimming.CharacterEllipsis;
+            var target = Glass.Text(task.TargetName, 10, Glass.Muted); target.TextTrimming = TextTrimming.CharacterEllipsis;
+            info.Children.Add(summary); info.Children.Add(target); Glass.On(editLayout, info, 0, 1);
+            Glass.On(editLayout, Glass.Text("›", 19, Glass.Muted), 0, 2);
+            edit.Content = editLayout;
+            Glass.On(rowLayout, edit, 0, 0);
+            var toggle = Glass.Button("开始", Glass.White);
+            toggle.Height = 29; toggle.MinWidth = 53; toggle.FontSize = 11;
+            toggle.Click += (sender, args) =>
+            {
+                if (task.Target == null && !task.Worker.State.HasSession) { ShowEditor(task); if (task.Target == null) ChooseWindow(task); }
+                else ToggleOne(task);
+            };
+            Glass.On(rowLayout, toggle, 0, 2);
+            var remove = Glass.DeleteButton(Glass.White);
+            remove.Click += (sender, args) => RemoveTask(task);
+            Glass.On(rowLayout, remove, 0, 4);
+            row.Child = rowLayout;
+            return new ProcessRow { Card = row, Summary = summary, Target = target, Edit = edit, Toggle = toggle };
+        }
+
+        private void SyncStatusTasks()
+        {
+            if (status == null) return;
+            foreach (var removed in processRows.Keys.Where(task => !tasks.Contains(task)).ToArray())
+            {
+                statusRows.Children.Remove(processRows[removed].Card);
+                processRows.Remove(removed);
+            }
+            for (var index = 0; index < tasks.Count; index++)
+            {
+                var task = tasks[index];
+                ProcessRow row;
+                if (!processRows.TryGetValue(task, out row))
+                {
+                    row = CreateStatusRow(task);
+                    processRows.Add(task, row);
+                }
+                if (index < statusRows.Children.Count && statusRows.Children[index] == row.Card) continue;
+                statusRows.Children.Remove(row.Card);
+                statusRows.Children.Insert(index, row.Card);
+            }
+            statusAdd.IsEnabled = tasks.Count < LayoutFile.MaxJobs;
+            status.Height = 100 + Math.Min(tasks.Count, 5) * 51;
+            statusEdge = new EdgeLight(tasks.Select(task => Palette.Get(task.Color).Rim).ToArray());
+            statusCard.BorderBrush = statusEdge.Brush;
+            if (status.IsVisible) status.KeepOnScreen();
+        }
+
         private void CloseStatus()
         {
             if (status == null) return;
@@ -1441,14 +2390,17 @@ namespace GlassClicker
 
         private void ClearStatus()
         {
-            status = null; statusEdge = null; statusStart = null; statusAnchor = null; processRows.Clear();
+            status = null; statusEdge = null; statusStart = statusAdd = null; statusAnchor = null;
+            statusRows = null; statusCard = null; processRows.Clear();
         }
 
         private void ShowOrbs()
         {
             hidden = false;
             hiddenEditor = null; hiddenEditorPosition = null; hiddenStatusAnchor = null;
+            hiddenActionOpen = hiddenPickerOpen = false;
             hiddenStatusPosition = null; hiddenWasExpanded = false;
+            if (profileTaskWindow != null) profileTaskWindow.RefreshCapacity();
             if (!packing && (tasks.Count == 0 || Collected))
             {
                 foreach (var task in tasks) task.Orb.Hide();
@@ -1466,24 +2418,33 @@ namespace GlassClicker
             }
             Touch();
             RefreshLabels();
-            frames.Start();
             SetRendering(true);
             QueueOutlineLayout();
         }
 
         private void HideOrbs()
         {
-            if (saveAt != 0) RememberCurrentLayout();
+            if (layoutSaveTimer.IsEnabled) RememberCurrentLayout();
+            StopDraftTrial(draftTrial, RunEnd.Hidden);
+            StopRepeatTrial(RunEnd.Hidden);
             hidden = true; expanded = false; packing = false; frames.Stop(); SetRendering(false);
+            targetRecovery.Stop();
             trayMenu.IsOpen = false;
             if (guide != null) guide.Close();
+            if (diagnosticsWindow != null) diagnosticsWindow.Close();
+            if (taskGroupsWindow != null) taskGroupsWindow.Close();
+            if (repeatSuggestionsDialog != null) repeatSuggestionsDialog.Close();
+            CloseRepeatHistory(closeReview: true);
             if (settingsDialog != null) settingsDialog.Close();
+            if (profileTaskWindow != null) profileTaskWindow.Close();
+            if (profileBrowser != null) profileBrowser.Close();
             CloseEditor(false); CloseStatus(); ForgetRemoval();
             motions.Clear(); mergeAfterEditor = null; Touch();
             hub.Hide();
             foreach (var task in tasks) task.Orb.Hide();
             ClearOutlines();
             if (!exiting) UpdateEditingPause();
+            trayShowsCount = false;
             tray.Text = Brand + " · 单击显示";
         }
 
@@ -1504,6 +2465,44 @@ namespace GlassClicker
             dialog.Height = Math.Min(dialog.Height, Math.Max(168, area.Height / dialog.Scale - 12));
             ShowWindow(dialog, new ScreenPoint(origin.X + 14, origin.Y + 20));
             Glass.Animate((FrameworkElement)dialog.Content, true);
+        }
+
+        public void ShowDiagnostics(GlassWindow owner, DiagnosticsWindow.ViewState initial = null)
+        {
+            if (diagnosticsWindow != null) { diagnosticsWindow.Activate(); return; }
+            var previous = new ForegroundReturn();
+            var taskPanel = owner as TaskPanel;
+            diagnosticsWindow = new DiagnosticsWindow(owner, runJournal, AlwaysOnTop,
+                taskPanel == null ? 0 : taskPanel.Task.JournalId, initial);
+            diagnosticsWindow.Closed += (sender, args) =>
+            {
+                diagnosticsWindow = null;
+                previous.Dispose();
+            };
+            if (initial == null) diagnosticsWindow.Show();
+            else
+            {
+                diagnosticsWindow.WindowStartupLocation = WindowStartupLocation.Manual;
+                ShowWindow(diagnosticsWindow, initial.Position);
+            }
+        }
+
+        internal void ShowTaskGroups(GlassWindow owner)
+        {
+            if (disposed || exiting) return;
+            if (taskGroupsWindow != null) { taskGroupsWindow.Activate(); return; }
+            var foreground = new ForegroundReturn();
+            var opened = new TaskGroupsWindow(this, foreground.Dispose);
+            taskGroupsWindow = opened;
+            opened.Closed += (sender, args) =>
+            {
+                if (taskGroupsWindow == opened) taskGroupsWindow = null;
+                foreground.Dispose();
+            };
+            var origin = owner == null ? Windows.Cursor() : owner.Position;
+            var area = Glass.Screen(origin).WorkingArea;
+            opened.Height = Math.Min(opened.Height, Math.Max(325, area.Height / opened.Scale - 14));
+            ShowWindow(opened, new ScreenPoint(origin.X + 14, origin.Y + 16));
         }
 
         private void ShowFirstGuide()
@@ -1533,10 +2532,17 @@ namespace GlassClicker
 
         private AppSettings ReadSettings()
         {
-            try { return LayoutFile.ReadSettings(settingsPath); }
+            try
+            {
+                bool recovered;
+                var settings = LayoutFile.ReadSessionSettings(settingsPath, out recovered);
+                if (recovered) startupSettingsNotice = "当前设置无法读取，已恢复上一份设置。";
+                return settings;
+            }
             catch (Exception error)
             {
                 if (!IsConfigError(error)) throw;
+                startupSettingsNotice = "无法读取设置，已载入默认设置。";
                 return new AppSettings();
             }
         }
@@ -1547,7 +2553,7 @@ namespace GlassClicker
             try
             {
                 Directory.CreateDirectory(dataRoot);
-                LayoutFile.Write(settingsPath, preferences);
+                LayoutFile.WriteSession(settingsPath, preferences);
                 return null;
             }
             catch (Exception error)
@@ -1564,9 +2570,360 @@ namespace GlassClicker
             return SaveSettings();
         }
 
+        public string ChangeSystemInactivityPause(bool enabled)
+        {
+            var error = UpdateSystemMonitoring(enabled);
+            if (error != null) return error;
+            preferences.PauseOnSystemInactivity = enabled;
+            return SaveSettings();
+        }
+
+        public string ChangeRepeatClickSuggestions(bool enabled)
+        {
+            ClearRepeatPause();
+            ClearRememberedRepeatPause();
+            var error = ObserveRepeatedClicks(enabled);
+            if (error == null)
+            {
+                preferences.RepeatClickSuggestions = enabled;
+                error = SaveSettings();
+            }
+            RefreshRepeatSuggestionControls(false);
+            return error;
+        }
+
+        private string ObserveRepeatedClicks(bool enabled)
+        {
+            if (!enabled)
+            {
+                ClearRecentRepeats();
+                DetachRepeatClickWatch();
+                repeatCooldowns.Clear();
+                StopRepeatTrial(RunEnd.Hidden);
+                if (repeatSuggestion != null && repeatSuggestion.AwaitingChoice) repeatSuggestion.Close();
+                return null;
+            }
+            if (RepeatClickSuggestions) return null;
+            var watcher = new MousePressWatch(app.Dispatcher, CaptureRepeatClick, PublishRepeatClick,
+                CanObserveRepeatClicks, RepeatWindowFilter());
+            if (!watcher.Available) return "无法启用鼠标事件监听。";
+            watcher.SetSlowCadence(preferences.SlowRepeatCadence);
+            repeatClickWatch = watcher;
+            return null;
+        }
+
+        private bool CanObserveRepeatClicks()
+        {
+            return !RepeatInterfaceBusy() && CanKeepRepeatSuggestion();
+        }
+
+        private bool RepeatInterfaceBusy()
+        {
+            return tracking != null || drawingLocator || settingsDialog != null || profileBrowser != null || repeatSuggestionsDialog != null;
+        }
+
+        private bool CanKeepRepeatSuggestion()
+        {
+            if (disposed || exiting || inactiveSystem != SystemInactivity.None) return false;
+            if (repeatSuggestionsPausedUntil == 0) return true;
+            if (clock.ElapsedMilliseconds < repeatSuggestionsPausedUntil) return false;
+            repeatSuggestionsPausedUntil = 0;
+            return true;
+        }
+
+        private RepeatClickOffer.CapturedPattern CaptureRepeatClick(RepeatClickPattern pattern)
+        {
+            if (!RepeatClickSuggestions || !CanObserveRepeatClicks()) return null;
+            var window = Windows.Root(pattern.Foreground);
+            if (window == IntPtr.Zero || SkipRepeatCandidate(window) || OutputAlreadyUsing(window)) return null;
+            return RepeatClickOffer.CapturePattern(pattern, window);
+        }
+
+        private void PublishRepeatClick(RepeatClickOffer.CapturedPattern captured, bool departed)
+        {
+            if (!RepeatClickSuggestions || !CanKeepRepeatSuggestion()) return;
+            var observed = captured.Observed;
+            var window = observed.Window;
+            if (observed.IsCurrent && (SkipRepeatCandidate(window) || OutputAlreadyUsing(window))) return;
+            var offer = RepeatClickOffer.Build(captured);
+            var historyOnly = departed || RepeatInterfaceBusy() || !offer.CanRun;
+            var now = clock.ElapsedMilliseconds;
+            var remembered = RememberRecentRepeat(offer, now, historyOnly);
+            if (historyOnly || TrayOnlyRepeatSuggestions || repeatHistory != null ||
+                repeatSuggestion != null && (repeatSuggestion.TargetWindow == window || !repeatSuggestion.Replaceable) ||
+                ShowRepeatOffer(remembered))
+                repeatCooldowns.Delay(window, offer.Handle.Life, now + RepeatSuggestionDelay);
+            else
+            {
+                remembered.TrayNotice = true;
+                UpdateRepeatNotice();
+            }
+        }
+
+        private bool OutputAlreadyUsing(IntPtr window)
+        {
+            if ((repeatTrial != null && repeatTrialTarget == window && repeatTrial.State.HasSession) ||
+                (draftTrial != null && draftTrial.State.HasSession && draftTask != null &&
+                    draftTask.Target != null && draftTask.Target.ObservesWindow(window) && draftTask.Target.Window == window))
+                return true;
+            foreach (var task in tasks)
+            {
+                var target = task.RunningTarget;
+                if (target != null && target.ObservesWindow(window) && task.Worker.State.HasSession && target.Window == window)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool EnsureRepeatHandback(RepeatSuggestionWindow prompt)
+        {
+            if (repeatHandbackWatch != null && repeatHandbackWatch.Available) return true;
+            var watch = new MousePressWatch(HandBackToPointer);
+            if (!watch.Available)
+            {
+                prompt.Status("鼠标接回暂不可用", true);
+                return false;
+            }
+            repeatHandbackWatch = watch;
+            return true;
+        }
+
+        private bool HandBackToPointer(ScreenPoint point)
+        {
+            var foreground = Windows.Root(Windows.CurrentForeground());
+            if (foreground == IntPtr.Zero) return false;
+            var hitChecked = false;
+            var handedBack = false;
+            foreach (var worker in repeatHandbacks)
+            {
+                if (!worker.CanHandBackAt(foreground)) continue;
+                if (!hitChecked && Windows.RootAt(point) != foreground) return false;
+                hitChecked = true;
+                handedBack |= worker.HandBackAt(foreground);
+            }
+            if (handedBack)
+            {
+                uint process;
+                var thread = Windows.Thread(foreground, out process);
+                if (thread != 0) repeatCooldowns.Delay(foreground, Windows.ObserveWindow(foreground, process, thread),
+                    clock.ElapsedMilliseconds + 15000);
+            }
+            return handedBack;
+        }
+
+        private void ReleaseRepeatHandback(RepeatWorker worker)
+        {
+            if (!repeatHandbacks.Remove(worker) || repeatHandbacks.Count != 0) return;
+            repeatHandbackWatch.Dispose();
+            repeatHandbackWatch = null;
+        }
+
+        private void AcceptRepeatOffer(RepeatSuggestionWindow prompt, RepeatSuggestionChoice choice)
+        {
+            if (repeatSuggestion != prompt || !prompt.CanAcceptChoice || exiting || disposed) return;
+            var oneStep = choice == RepeatSuggestionChoice.TrialStep;
+            var offer = oneStep ? prompt.SelectedScriptStepOffer() : prompt.SelectedOffer;
+            if (offer == null) return;
+            if (choice == RepeatSuggestionChoice.Ignore)
+            {
+                ForgetRecentRepeat(repeatSuggestionEntry);
+                repeatCooldowns.Delay(offer.Handle.Window, offer.Handle.Life, clock.ElapsedMilliseconds + RepeatSuggestionDelay);
+                prompt.Close();
+                return;
+            }
+            var targetCurrent = offer.Handle.IsCurrent;
+            if (choice != RepeatSuggestionChoice.Add && !targetCurrent)
+            {
+                prompt.Status("原窗口已关闭", true);
+                return;
+            }
+            if (choice == RepeatSuggestionChoice.PauseWindow)
+            {
+                var paused = PauseRepeatWindow(offer);
+                if (paused == null) prompt.Status("原窗口已关闭", true);
+                else
+                {
+                    ForgetRecentRepeat(repeatSuggestionEntry);
+                    prompt.ShowWindowPaused(() => ResumeRepeatWindow(paused), CanPauseRepeatApplication(paused.Target.Image) ?
+                        (Func<string>)(() => PauseRepeatApplication(prompt, paused)) : null);
+                }
+                return;
+            }
+            var output = choice != RepeatSuggestionChoice.Add;
+            if (output && !prompt.RefreshPlacement()) return;
+            if (output && !offer.CanRun)
+            {
+                prompt.Status("目标窗口或点击位置已改变", true);
+                return;
+            }
+            if (output && (OutputAlreadyUsing(offer.Handle.Window) || inactiveSystem != SystemInactivity.None ||
+                retiring.Any(worker => worker.State.HasSession) || draftTrial != null && draftTrial.State.HasSession))
+            {
+                prompt.Status("现有输出正在使用该窗口或结束中", true);
+                return;
+            }
+            if (choice == RepeatSuggestionChoice.Trial || oneStep)
+            {
+                StartRepeatTrial(prompt, offer, oneStep);
+                return;
+            }
+            if (tasks.Count >= LayoutFile.MaxJobs)
+            {
+                prompt.Status("任务已满", true);
+                return;
+            }
+            if (output && !EnsureRepeatHandback(prompt)) return;
+
+            var before = tasks.Count;
+            var color = AvailableTaskColors()[0];
+            var task = MakeTask(prompt.CreateSelectedJob(color), before, useSavedPosition: false);
+            task.Target = targetCurrent ? offer.Binding : null;
+            ForgetRecentRepeat(repeatSuggestionEntry);
+            if (historyReview == prompt) CloseRepeatHistory();
+            if (removedTask != null && removedTask.Color == color) ForgetRemoval();
+            ArrangeJoinedTasks(before);
+            RefreshAfterJoin();
+            if (!output)
+            {
+                prompt.Close();
+                if (hidden) ShowOrbs();
+                OpenEditor(task, null, autoRecognize: false);
+                return;
+            }
+
+            StartTakeover(task, offer, prompt);
+        }
+
+        private void StartRepeatTrial(RepeatSuggestionWindow prompt, RepeatClickOffer offer, bool oneStep)
+        {
+            if (!EnsureRepeatHandback(prompt)) return;
+            prompt.StopPointPreview();
+            var worker = new RepeatWorker();
+            var interval = offer.Pattern.Interval;
+            var timeout = (interval + 999) / 1000 + 3;
+            var record = runJournal.Create(++journalTaskSequence, "点击建议", profileName, RunSource.SuggestionTrial,
+                interval, 0, 1, worker);
+            repeatHandbacks.Add(worker);
+            if (!worker.Start(offer.Binding, offer.Sequence, interval, 0, 1, Stopwatch.GetTimestamp(),
+                runSeconds: timeout, foregroundOnly: true, lostWindowSeconds: 2, onCompleted: outcome =>
+                {
+                    record.Finish(outcome);
+                    if (app.Dispatcher.HasShutdownStarted) return;
+                    app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                    {
+                        ReleaseRepeatHandback(worker);
+                        if (repeatTrial == worker)
+                        {
+                            repeatTrial = null;
+                            repeatTrialTarget = IntPtr.Zero;
+                        }
+                        retiring.Remove(worker);
+                        if (repeatSuggestion == prompt && prompt.IsVisible) prompt.ShowTrialFinished(outcome);
+                    }));
+                }, pointerHandback: true, foregroundNotifications: foregroundHook != IntPtr.Zero))
+            {
+                ReleaseRepeatHandback(worker);
+                prompt.Status("试跑无法启动", true);
+                return;
+            }
+            repeatTrial = worker;
+            repeatTrialTarget = offer.Handle.Window;
+            runJournal.Track(record);
+            prompt.ShowRunning(worker, () => StopRepeatTrial(RunEnd.Manual), oneStep);
+        }
+
+        private void StopRepeatTrial(RunEnd reason)
+        {
+            var worker = repeatTrial;
+            if (worker == null || !worker.State.HasSession) return;
+            worker.Stop(reason);
+            if (!retiring.Contains(worker)) retiring.Add(worker);
+        }
+
+        private string UpdateSystemMonitoring(bool enabled)
+        {
+            if (systemMonitoring == enabled) return null;
+            if (enabled)
+            {
+                try
+                {
+                    SystemEvents.SessionSwitch += SystemSessionChanged;
+                    SystemEvents.PowerModeChanged += PowerModeChanged;
+                }
+                catch (Exception error)
+                {
+                    if (!IsConfigError(error)) throw;
+                    SystemEvents.SessionSwitch -= SystemSessionChanged;
+                    return "无法监听 Windows 会话。" + error.Message;
+                }
+            }
+            else
+            {
+                SystemEvents.SessionSwitch -= SystemSessionChanged;
+                SystemEvents.PowerModeChanged -= PowerModeChanged;
+                inactiveSystem = SystemInactivity.None;
+                foreach (var task in tasks) task.Worker.SetSystemPause(false);
+            }
+            systemMonitoring = enabled;
+            return null;
+        }
+
+        private void SystemSessionChanged(object sender, SessionSwitchEventArgs args)
+        {
+            switch (args.Reason)
+            {
+                case SessionSwitchReason.SessionLock: QueueSystemInactivity(SystemInactivity.Locked, true); break;
+                case SessionSwitchReason.SessionUnlock: QueueSystemInactivity(SystemInactivity.Locked, false); break;
+                case SessionSwitchReason.ConsoleDisconnect:
+                case SessionSwitchReason.RemoteDisconnect: QueueSystemInactivity(SystemInactivity.Disconnected, true); break;
+                case SessionSwitchReason.ConsoleConnect:
+                case SessionSwitchReason.RemoteConnect: QueueSystemInactivity(SystemInactivity.Disconnected, false); break;
+            }
+        }
+
+        private void PowerModeChanged(object sender, PowerModeChangedEventArgs args)
+        {
+            if (args.Mode == PowerModes.Suspend) QueueSystemInactivity(SystemInactivity.Sleeping, true);
+            else if (args.Mode == PowerModes.Resume) QueueSystemInactivity(SystemInactivity.Sleeping, false);
+        }
+
+        private void QueueSystemInactivity(SystemInactivity policy, bool paused)
+        {
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(() =>
+            {
+                if (systemMonitoring && !disposed && !exiting) ApplySystemInactivity(policy, paused);
+            }));
+        }
+
+        private void ApplySystemInactivity(SystemInactivity policy, bool paused)
+        {
+            var wasInactive = inactiveSystem != SystemInactivity.None;
+            if (paused) inactiveSystem |= policy;
+            else inactiveSystem &= ~policy;
+            var inactive = inactiveSystem != SystemInactivity.None;
+            if (wasInactive == inactive) return;
+            if (inactive)
+            {
+                ClearRecentRepeats();
+                StopDraftTrial(draftTrial, RunEnd.SystemSuspended);
+                StopRepeatTrial(RunEnd.SystemSuspended);
+                if (repeatSuggestion != null && repeatSuggestion.AwaitingChoice) repeatSuggestion.Close();
+            }
+            foreach (var task in tasks) task.Worker.SetSystemPause(inactive);
+            RefreshLabels();
+            QueueOutlineLayout();
+        }
+
+        private void SessionEnding(object sender, SessionEndingCancelEventArgs args)
+        {
+            StopAll(RunEnd.SystemSuspended);
+            RememberCurrentLayout();
+        }
+
         public string ChangeShowClickCounts(bool enabled)
         {
             preferences.ShowClickCounts = enabled;
+            if (repeatSuggestion != null) repeatSuggestion.SetShowClickCounts(enabled);
             trayRefresh = -1000;
             RefreshLabels();
             return SaveSettings();
@@ -1639,9 +2996,17 @@ namespace GlassClicker
                 Directory.CreateDirectory(profilesRoot);
                 LayoutFile.Write(ProfilePath(name), layout);
                 profileName = name;
-                LayoutFile.Write(layoutPath, CaptureSessionLayout());
                 owner.RefreshProfileName();
-                owner.Notice("已保存「" + name + "」");
+                try
+                {
+                    layoutSaver.WriteNow(CaptureSessionLayout());
+                    owner.Notice("已保存「" + name + "」");
+                }
+                catch (Exception error)
+                {
+                    if (!IsConfigError(error)) throw;
+                    owner.Notice("配置已保存。启动布局写入失败。" + error.Message, true);
+                }
                 UiSounds.Click();
             }
             catch (Exception error)
@@ -1653,11 +3018,27 @@ namespace GlassClicker
 
         public void OpenConfiguration(GlassWindow owner)
         {
+            ShowConfiguration(owner, null);
+        }
+
+        private void ShowConfiguration(GlassWindow owner, ProfileDialog.ViewState restored)
+        {
             OverlayInput.End(owner, true);
+            if (profileTaskWindow != null) { profileTaskWindow.RaiseWithoutFocus(); return; }
             if (profileBrowser != null) { profileBrowser.RaiseWithoutFocus(); return; }
             try
             {
-                var picker = new ProfileDialog(owner, false, ProfileNames(), profileName, DeleteProfile, () => HasRunningJobs);
+                var picker = new ProfileDialog(owner, false, ProfileNames(), profileName, DeleteProfile,
+                    hasOutput: () => HasRunningJobs || PendingGroupStarts != 0 || (draftTrial != null && draftTrial.State.HasSession),
+                    rename: RenameProfile, duplicate: profiles.Duplicate, export: profiles.Export,
+                    canRestore: () => profiles.CanRestore, restore: profiles.RestoreRemoved,
+                    preview: path => PreviewProfileTasks(path, null), hasJoined: () => CanUndoJoin,
+                    undoJoined: UndoProfileJoin, restored: restored, previewCurrent: () => PreviewProfileTasks(null, null),
+                    confirmSwitch: path =>
+                    {
+                        PreviewProfileTasks(path, null);
+                        if (profileTaskWindow != null) profileTaskWindow.AskReplacement();
+                    });
                 picker.Topmost = AlwaysOnTop;
                 profileBrowser = picker;
                 picker.Closed += (sender, args) => { profileBrowser = null; QueueEditingPause(); };
@@ -1673,17 +3054,28 @@ namespace GlassClicker
 
         private void LoadConfiguration(GlassWindow owner, string path)
         {
+            ApplyConfiguration(owner, path, null);
+        }
+
+        private void ApplyConfiguration(GlassWindow owner, string path, SavedLayout inspected)
+        {
             try
             {
                 var import = Path.IsPathRooted(path);
-                var layout = LayoutFile.Read(import ? path : ProfilePath(path));
+                var layout = inspected ?? LayoutFile.Read(import ? path : ProfilePath(path));
                 var name = import ? ImportProfile(path, layout) : path;
                 Directory.CreateDirectory(dataRoot);
                 layout.ProfileName = name;
                 layout.View = null;
-                LayoutFile.Write(layoutPath, layout);
                 profileName = name;
                 var keyLoaded = LoadLayout(layout, false);
+                try { layoutSaver.WriteNow(CaptureSessionLayout()); }
+                catch (Exception error)
+                {
+                    if (!IsConfigError(error)) throw;
+                    ConfigurationNotice(owner, "本次已切换配置。启动布局写入失败。" + error.Message);
+                    return;
+                }
                 if (owner != null && settingsDialog == owner && owner.IsVisible) owner.Close();
                 UiSounds.Click();
                 if (!keyLoaded) tray.ShowBalloonTip(3500, "已切换配置", "配置内的快捷键不可用，可从悬浮球开始。", Forms.ToolTipIcon.Warning);
@@ -1695,25 +3087,247 @@ namespace GlassClicker
             }
         }
 
+        private void PreviewProfileTasks(string source, ProfileTaskWindow.ViewState restored)
+        {
+            var browser = profileBrowser;
+            if (browser == null) return;
+            if (profileTaskWindow != null) { profileTaskWindow.RaiseWithoutFocus(); return; }
+            try
+            {
+                var current = source == null;
+                var path = current ? null : Path.IsPathRooted(source) ? Path.GetFullPath(source) : ProfilePath(source);
+                var layout = restored != null ? restored.Layout : current ? CaptureLayout() : LayoutFile.Read(path);
+                var owner = browser.Owner as GlassWindow;
+                ProfileTaskWindow preview = null;
+                Action replace = null;
+                if (!current) replace = () =>
+                {
+                    preview.Close();
+                    browser.Close();
+                    ApplyConfiguration(owner, source, layout);
+                };
+                preview = new ProfileTaskWindow(browser, layout, source ?? "当前任务", path, () => FreeTaskSlots, PlanJoin, selection =>
+                {
+                    var notice = JoinProfileTasks(selection);
+                    preview.Close();
+                    browser.Notice(notice);
+                    return notice;
+                }, selection =>
+                {
+                    var name = profiles.SaveSelection(preview.SaveTitle(), selection);
+                    browser.AddStoredProfile(name);
+                    return name;
+                }, replace, restored, () => PendingGroupStarts);
+                profileTaskWindow = preview;
+                browser.SetPreviewOpen(true);
+                preview.Closed += (sender, args) =>
+                {
+                    if (profileTaskWindow == preview) profileTaskWindow = null;
+                    if (!hidden && !exiting && profileBrowser == browser) browser.SetPreviewOpen(false);
+                };
+                try { preview.ShowPreview(); }
+                catch
+                {
+                    profileTaskWindow = null;
+                    browser.SetPreviewOpen(false);
+                    throw;
+                }
+            }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                browser.Notice("无法预览。" + error.Message, true);
+            }
+        }
+
         private string ImportProfile(string path, SavedLayout layout)
         {
-            var file = Path.GetFileName(path);
-            var title = file.EndsWith(ProfileSuffix, StringComparison.OrdinalIgnoreCase)
-                ? file.Substring(0, file.Length - ProfileSuffix.Length) : Path.GetFileNameWithoutExtension(file);
-            if (!ProfileDialog.ValidName(title)) title = "导入配置";
-            var name = title;
-            if (String.Equals(Path.GetFullPath(path), Path.GetFullPath(ProfilePath(name)), StringComparison.OrdinalIgnoreCase))
-                return name;
-            Directory.CreateDirectory(profilesRoot);
-            for (var index = 2; File.Exists(ProfilePath(name)); index++)
+            return profiles.Import(path, layout);
+        }
+
+        private int FreeTaskSlots { get { return LayoutFile.MaxJobs - tasks.Count; } }
+        private bool CanUndoJoin { get { return latestJoined.Any(tasks.Contains); } }
+
+        private int[] AvailableTaskColors()
+        {
+            return Enumerable.Range(0, LayoutFile.MaxJobs).Where(color => tasks.All(task => task.Color != color))
+                .OrderBy(color => removedTask != null && color == removedTask.Color).ToArray();
+        }
+
+
+        private ProfileMergePlan PlanJoin(ProfileSelection selection)
+        {
+            return new ProfileMergePlan(selection, AvailableTaskColors(), tasks.Select(task => task.Name),
+                key => key.SameKeys(shortcut) || key.SameKeys(emergencyKey) || IsOverlayKey(key) || IsAssigned(key),
+                tasks.Select(task => task.GroupName).Where(group => group != null));
+        }
+
+        private string JoinProfileTasks(ProfileSelection selection)
+        {
+            var plan = PlanJoin(selection);
+            if (!plan.Fits) throw new FormatException("只剩 " + plan.Available + " 个空位。");
+            var before = tasks.Count;
+            var joined = new List<ClickTask>(plan.Jobs.Length);
+            var conflicts = plan.HotkeyConflicts;
+            try
             {
-                var suffix = " (" + index + ")";
-                name = title.Substring(0, Math.Min(title.Length, 48 - suffix.Length)).TrimEnd() + suffix;
+                foreach (var job in plan.Jobs)
+                {
+                    var task = MakeTask(job, tasks.Count, useSavedPosition: false);
+                    joined.Add(task);
+                    if (task.Hotkey != null && !keySuspended)
+                    {
+                        task.HotkeyRegistered = RegisterAdditional(FirstTaskKeyId + task.Color, task.Hotkey);
+                        if (!task.HotkeyRegistered)
+                        {
+                            task.Hotkey = null;
+                            conflicts++;
+                        }
+                    }
+                }
             }
-            layout.ProfileName = null;
-            layout.View = null;
-            LayoutFile.Write(ProfilePath(name), layout);
-            return name;
+            catch
+            {
+                foreach (var task in joined)
+                {
+                    ReleaseTaskShortcut(task);
+                    tasks.Remove(task);
+                    task.Orb.Close();
+                }
+                throw;
+            }
+
+            latestJoined = joined.ToArray();
+            if (removedTask != null && joined.Any(task => task.Color == removedTask.Color)) ForgetRemoval();
+            ArrangeJoinedTasks(before);
+            RefreshAfterJoin();
+            var message = "已加入 " + joined.Count + " 项";
+            if (plan.Renamed > 0) message += " · " + plan.Renamed + " 项避开同名";
+            if (plan.GroupsRenamed > 0) message += " · " + plan.GroupsRenamed + " 组避开同名";
+            if (conflicts > 0) message += " · 清除 " + conflicts + " 个冲突快捷键";
+            return message;
+        }
+
+        private void ArrangeJoinedTasks(int previousCount)
+        {
+            if (previousCount != 1 || tasks.Count <= 1) return;
+            hubHome = tasks[0].Home;
+            tasks[0].Home = NewHome(0);
+        }
+
+        private string UndoProfileJoin()
+        {
+            var joined = latestJoined.Where(tasks.Contains).ToArray();
+            latestJoined = new ClickTask[0];
+            if (joined.Length == 0) return "没有可撤销的加入记录";
+            foreach (var task in joined)
+            {
+                if (draftTask == task) StopDraftTrial(draftTrial, RunEnd.ImportUndone);
+                if (task.Worker.State.HasSession)
+                {
+                    task.Worker.Stop(RunEnd.ImportUndone);
+                    retiring.Add(task.Worker);
+                }
+                tasks.Remove(task);
+                ReleaseTaskShortcut(task);
+                if (tracking == task) Arm(null);
+                if (panel != null && panel.Task == task) CloseEditor(false);
+                if (mergeAfterEditor == task) mergeAfterEditor = null;
+                if (statusAnchor == task.Orb) statusAnchor = hub;
+                CancelMotion(task.Orb);
+                task.Orb.Close();
+            }
+            UpdateGroupStarts();
+            if (tasks.Count <= 1)
+            {
+                expanded = false;
+                if (tasks.Count == 1) tasks[0].Home = hubHome;
+            }
+            RefreshAfterJoin();
+            return "已撤销加入 " + joined.Length + " 项";
+        }
+
+        private void RefreshAfterJoin()
+        {
+            FinishPacking();
+            ArmHotkeyWatch();
+            if (!hidden) ShowOrbs();
+            if (tasks.Count == 0) CloseStatus();
+            else SyncStatusTasks();
+            RefreshLabels();
+            QueueOutlineLayout();
+            RememberCurrentLayout();
+        }
+
+        public async void ExportProfileLibrary(SettingsDialog owner)
+        {
+            if (ProfileLibraryBusy) return;
+            OverlayInput.End(owner, true);
+            try
+            {
+                var picker = new SaveFileDialog
+                {
+                    Title = "备份配置库", FileName = "ArcGlow-配置库.zip", DefaultExt = ".zip", AddExtension = true,
+                    OverwritePrompt = true, Filter = "完整配置库 (*.zip)|*.zip|便携配置库 (*.zip)|*.zip"
+                };
+                using (new ForegroundReturn()) if (picker.ShowDialog(owner) != true) return;
+                var path = picker.FileName;
+                var portable = picker.FilterIndex == 2;
+                await RunProfileLibraryOperation(owner, () =>
+                    Tuple.Create("已备份 " + ProfileArchive.Export(profiles, path, portable) + " 份配置", false), true);
+            }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                owner.Notice("备份配置库失败。" + error.Message, true);
+            }
+        }
+
+        public async void RestoreProfileLibrary(SettingsDialog owner)
+        {
+            if (ProfileLibraryBusy) return;
+            OverlayInput.End(owner, true);
+            try
+            {
+                var picker = new OpenFileDialog { Title = "恢复配置库", Filter = "弧光配置库 (*.zip)|*.zip" };
+                using (new ForegroundReturn()) if (picker.ShowDialog(owner) != true) return;
+                var path = picker.FileName;
+                await RunProfileLibraryOperation(owner, () =>
+                {
+                    var result = ProfileArchive.Restore(profiles, path);
+                    var message = "已恢复 " + result.Restored + " 份 · 相同的配置 " + result.Existing + " 份";
+                    return Tuple.Create(result.Error == null ? message : message + "。" + result.Error, result.Error != null);
+                }, false);
+            }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                owner.Notice("恢复配置库失败。" + error.Message, true);
+            }
+        }
+
+        internal async Task RunProfileLibraryOperation(SettingsDialog owner, Func<Tuple<string, bool>> work, bool backup)
+        {
+            if (ProfileLibraryBusy) return;
+            ProfileLibraryBusy = true;
+            owner.RefreshProfileLibraryControls();
+            owner.Notice(backup ? "正在备份配置库…" : "正在恢复配置库…");
+            try
+            {
+                var result = await Task.Run(work);
+                (settingsDialog ?? owner).Notice(result.Item1, result.Item2);
+            }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                (settingsDialog ?? owner).Notice((backup ? "备份配置库失败。" : "恢复配置库失败。") + error.Message, true);
+            }
+            finally
+            {
+                ProfileLibraryBusy = false;
+                owner.RefreshProfileLibraryControls();
+                if (settingsDialog != null && settingsDialog != owner) settingsDialog.RefreshProfileLibraryControls();
+            }
         }
 
         public void ExportSource(SettingsDialog owner)
@@ -1757,8 +3371,7 @@ namespace GlassClicker
 
         private string[] ProfileNames()
         {
-            return Directory.Exists(profilesRoot) ? Directory.GetFiles(profilesRoot, "*" + ProfileSuffix)
-                .Select(Path.GetFileName).Select(file => file.Substring(0, file.Length - ProfileSuffix.Length)).OrderBy(file => file).ToArray() : new string[0];
+            return profiles.Names();
         }
 
         private string ChooseProfileName(SettingsDialog owner)
@@ -1775,39 +3388,59 @@ namespace GlassClicker
 
         private string ProfilePath(string name)
         {
-            if (!ProfileDialog.ValidName(name)) throw new FormatException("配置名称无效。");
-            return Path.Combine(profilesRoot, name + ProfileSuffix);
+            return profiles.FilePath(name);
         }
 
         private void DeleteProfile(string name)
         {
-            File.Delete(ProfilePath(name));
+            profiles.Remove(name);
             if (!String.Equals(profileName, name, StringComparison.OrdinalIgnoreCase)) return;
             profileName = null;
             if (settingsDialog != null) settingsDialog.RefreshProfileName();
             ScheduleLayoutSave();
         }
 
+        private string RenameProfile(string name, string replacement)
+        {
+            var renamed = profiles.Rename(name, replacement);
+            if (!String.Equals(profileName, name, StringComparison.OrdinalIgnoreCase)) return renamed;
+            profileName = renamed;
+            if (settingsDialog != null) settingsDialog.RefreshProfileName();
+            ScheduleLayoutSave();
+            return renamed;
+        }
+
         private bool LoadLayout(SavedLayout layout, bool restoreView)
         {
-            var keyLoaded = UseShortcut(Shortcut.Parse(layout.Shortcut));
+            CancelGroupStarts();
+            ClearRecentRepeats();
+            if (taskGroupsWindow != null) taskGroupsWindow.Close();
+            StopDraftTrial(draftTrial, RunEnd.LayoutChanged);
+            StopRepeatTrial(RunEnd.LayoutChanged);
+            if (repeatSuggestion != null && (repeatSuggestion.AwaitingChoice || repeatSuggestion.IsTrial)) repeatSuggestion.Close();
+            latestJoined = new ClickTask[0];
+            ReleaseExtraShortcuts();
             CloseEditor(false); CloseStatus(); ForgetRemoval(); ClearOutlines();
             Arm(null); motions.Clear(); expanded = false; packing = false; mergeAfterEditor = null;
             foreach (var task in tasks)
             {
                 if (task.Worker.State.HasSession)
                 {
-                    task.Worker.Stop();
+                    task.Worker.Stop(RunEnd.LayoutChanged);
                     retiring.Add(task.Worker);
                 }
                 task.Orb.Close();
             }
             tasks.Clear(); hub.Hide();
+            var key = layout.CompiledShortcut;
+            var keyLoaded = UseShortcut(key != null && key.Text == layout.Shortcut ? key : Shortcut.Parse(layout.Shortcut));
             if (layout.HubLeft.HasValue && layout.HubTop.HasValue)
                 hubHome = ClampAt(new ScreenPoint(layout.HubLeft.Value, layout.HubTop.Value), 160, 118, hub.Scale);
             statusHome = layout.OutputLeft.HasValue && layout.OutputTop.HasValue
                 ? (ScreenPoint?)new ScreenPoint(layout.OutputLeft.Value, layout.OutputTop.Value) : null;
-            foreach (var saved in layout.Jobs) MakeTask(saved, tasks.Count);
+            foreach (var saved in layout.Jobs) MakeTask(saved, tasks.Count, useSavedPosition: !layout.Portable);
+            if (!keySuspended) RegisterExtraShortcuts();
+            ArmHotkeyWatch();
             var view = restoreView ? layout.View : null;
             if (restoreView && ProfileDialog.ValidName(layout.ProfileName) && File.Exists(ProfilePath(layout.ProfileName)))
                 profileName = layout.ProfileName;
@@ -1830,7 +3463,7 @@ namespace GlassClicker
 
         private SavedLayout CaptureLayout()
         {
-            return new SavedLayout { Version = 1, Shortcut = shortcut.Text, HubLeft = hubHome.X, HubTop = hubHome.Y,
+            return new SavedLayout { Version = 1, Shortcut = shortcut.Text, CompiledShortcut = shortcut, HubLeft = hubHome.X, HubTop = hubHome.Y,
                 OutputLeft = statusHome.HasValue ? (int?)statusHome.Value.X : null,
                 OutputTop = statusHome.HasValue ? (int?)statusHome.Value.Y : null,
                 Jobs = tasks.Select(task => task.Snapshot(false)).ToList() };
@@ -1855,29 +3488,50 @@ namespace GlassClicker
 
         private void RememberCurrentLayout()
         {
-            saveAt = 0;
+            layoutSaveTimer.Stop();
             if (!rememberChanges) return;
             try
             {
-                var layout = CaptureSessionLayout();
-                Directory.CreateDirectory(dataRoot);
-                LayoutFile.Write(layoutPath, layout);
+                layoutSaver.WriteNow(CaptureSessionLayout());
+                ReportLayoutSave(null);
             }
             catch (Exception error)
             {
                 if (!IsConfigError(error)) throw;
+                ReportLayoutSave(error);
             }
+        }
+
+        private void EnqueueLayoutSave()
+        {
+            layoutSaveTimer.Stop();
+            if (!rememberChanges) return;
+            try { layoutSaver.Enqueue(CaptureSessionLayout()); }
+            catch (Exception error)
+            {
+                if (!IsConfigError(error)) throw;
+                ReportLayoutSave(error);
+            }
+        }
+
+        private void ReportLayoutSave(Exception error)
+        {
+            if (error == null) { lastLayoutError = null; return; }
+            if (lastLayoutError == error.Message) return;
+            lastLayoutError = error.Message;
+            Report("自动保存布局失败。" + error.Message, true);
         }
 
         public void ScheduleLayoutSave()
         {
-            if (rememberChanges) saveAt = clock.ElapsedMilliseconds + 450;
+            if (!rememberChanges || disposed || exiting) return;
+            layoutSaveTimer.Stop();
+            layoutSaveTimer.Start();
         }
 
         internal static bool IsConfigError(Exception error)
         {
-            return error is FormatException || error is IOException || error is UnauthorizedAccessException ||
-                error is ArgumentException || error is InvalidOperationException || error is System.Security.SecurityException;
+            return LayoutFile.IsConfigProblem(error);
         }
 
         private void Report(string message, bool important = false)
@@ -1892,25 +3546,11 @@ namespace GlassClicker
             // While a pointer is captured, preview changes are handled by the locator timer.
             if (PointerDrag.InProgress) return;
             var now = clock.ElapsedMilliseconds;
-            if (saveAt != 0 && now >= saveAt) RememberCurrentLayout();
-            if (undoToast != null && now >= undoUntil && !undoToast.IsMouseOver) ForgetRemoval();
             retiring.RemoveAll(worker => !worker.State.HasSession);
             if (now - lastLabels >= 125)
             {
                 lastLabels = now;
-                if (rememberChanges && !keyRegistered && !keySuspended && now >= shortcutRetry)
-                {
-                    shortcutRetry = now + 1500;
-                    keyRegistered = RegisterShortcut(shortcut);
-                    if (keyRegistered && panel != null) panel.ShortcutRestored();
-                }
                 if (foregroundHook == IntPtr.Zero && !keySuspended) ObserveForeground();
-                if (now - lastRecovery >= 950)
-                {
-                    lastRecovery = now;
-                    foreach (var task in tasks)
-                        if (!task.Worker.State.HasSession && task.Target != null && task.Target.Window == IntPtr.Zero) task.Target.Resolve();
-                }
                 if (panel != null || status != null)
                 {
                     var fullscreen = ForegroundFullscreen() != IntPtr.Zero;
@@ -1919,7 +3559,13 @@ namespace GlassClicker
                 }
                 RefreshLabels();
             }
-            if (outlineDirty || now - lastOutlineLayout >= 140) RefreshOutlineLayout();
+            if (outlineDirty || movedOutlines.Count != 0) RefreshPendingOutlines();
+            else if (outlines.Count != 0 || locator != null)
+            {
+                var interval = surfaceHook == IntPtr.Zero || foregroundHook == IntPtr.Zero || lifecycleHook == IntPtr.Zero ?
+                    OutlineFallbackMs : OutlineWatchdogMs;
+                if (now - lastOutlineLayout >= interval) RefreshOutlineLayout();
+            }
             if (packing || !expanded || tasks.Count < 2 || panel != null) return;
             if (mergeAt != 0)
             {
@@ -1930,6 +3576,53 @@ namespace GlassClicker
                 task.Orb.ContextMenu.IsOpen) || (status != null && (status.IsMouseOver || status.IsMouseCaptureWithin)))
                 lastInteraction = now;
             if (now - lastInteraction >= (status == null ? OrbsOnlyIdle : ProcessPanelIdle)) Collapse();
+        }
+
+        private void RecoverIdleTargets()
+        {
+            if (PointerDrag.InProgress || hidden || disposed || exiting) return;
+            var restored = false;
+            foreach (var task in tasks)
+            {
+                var target = task.Target;
+                if (target == null || !target.CanRecover || task.Worker.State.HasSession || target.Window != IntPtr.Zero) continue;
+                if (target.Resolve() != null) restored = true;
+            }
+            if (restored) ScheduleLayoutSave();
+            RefreshLabels();
+        }
+
+        private void TargetWindowChanged(IntPtr window, bool title = false, bool visibility = false, bool retired = false)
+        {
+            if (window == IntPtr.Zero || disposed || exiting || (hidden && !title)) return;
+            var affected = false;
+            foreach (var task in tasks)
+            {
+                affected |= MatchTargetChange(task.Target, window, title, visibility, retired);
+                if (task.RunningTarget != task.Target)
+                    affected |= MatchTargetChange(task.RunningTarget, window, title, visibility, retired);
+            }
+            if (!affected) return;
+            if (title) UpdateTakeoverTarget(renamedWindow: window);
+            QueueLabelRefresh();
+        }
+
+        private static bool MatchTargetChange(TargetBinding target, IntPtr window, bool title, bool visibility, bool retired)
+        {
+            if (target == null || !target.ObservesWindow(window, retired) || (visibility && !target.NeedsVisibilityCheck)) return false;
+            if (title) target.InvalidateName();
+            return true;
+        }
+
+        private void QueueLabelRefresh()
+        {
+            if (hidden || disposed || exiting || labelsQueued) return;
+            labelsQueued = true;
+            app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                labelsQueued = false;
+                if (!hidden && !disposed && !exiting) RefreshLabels();
+            }));
         }
 
         private void Touch()
@@ -1996,18 +3689,57 @@ namespace GlassClicker
         private void QueueOutlineLayout()
         {
             outlineDirty = true;
+            movedOutlines.Clear();
+            ScheduleOutlineRefresh();
+        }
+
+        private void QueueOutlineMovement(IntPtr window)
+        {
+            if (hidden || disposed) return;
+            var markerTarget = locatorTask == null ? null : locatorTask.Target;
+            if (!outlines.ContainsKey(window) && (markerTarget == null || !markerTarget.ObservesWindow(window))) return;
+            if (!outlineDirty) movedOutlines.Add(window);
+            ScheduleOutlineRefresh();
+        }
+
+        private void ScheduleOutlineRefresh()
+        {
             if (hidden || disposed || outlineQueued || PointerDrag.InProgress) return;
             outlineQueued = true;
             app.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
             {
                 outlineQueued = false;
-                if (outlineDirty && !hidden && !disposed) RefreshOutlineLayout();
+                if (!hidden && !disposed && !PointerDrag.InProgress) RefreshPendingOutlines();
             }));
+        }
+
+        private void RefreshPendingOutlines()
+        {
+            if (outlineDirty)
+            {
+                RefreshOutlineLayout();
+                return;
+            }
+            if (movedOutlines.Count == 0) return;
+            outlineMoves.Clear();
+            outlineMoves.AddRange(movedOutlines);
+            movedOutlines.Clear();
+            var markerTarget = locatorTask == null ? null : locatorTask.Target;
+            var strength = OutlineStrength;
+            foreach (var window in outlineMoves)
+            {
+                if (markerTarget != null && markerTarget.ObservesWindow(window)) MoveLocator();
+                WindowOutline outline;
+                List<int> colors;
+                if (outlines.TryGetValue(window, out outline) && outlineGroups.TryGetValue(window, out colors))
+                    outline.Layout(colors, strength);
+            }
         }
 
         private void RefreshOutlineLayout()
         {
             outlineDirty = false;
+            movedOutlines.Clear();
             lastOutlineLayout = clock.ElapsedMilliseconds;
             MoveLocator();
             UpdateOutlines();
@@ -2015,86 +3747,132 @@ namespace GlassClicker
 
         private void RefreshLabels()
         {
+            if (taskGroupsWindow != null) taskGroupsWindow.Refresh();
+            if (repeatSuggestion != null) repeatSuggestion.SetWorkspaceFull(tasks.Count >= LayoutFile.MaxJobs);
             var outputEdge = statusEdge;
-            var activeColors = outputEdge == null ? null : new List<Color>();
+            activeColors.Clear();
             var showCounts = ShowClickCounts;
+            var showHub = hub.IsVisible;
+            var groupRunning = false;
+            var anyIdle = false;
+            var anySession = false;
+            var recoveryPending = false;
+            var strength = OutlineStrength;
+            var outlineChanged = false;
             long total = 0;
             for (var i = 0; i < tasks.Count; i++)
             {
                 var task = tasks[i]; var state = task.Worker.State;
-                total += state.Count;
-                var keys = state.Phase == RunPhase.Active && state.Detail != null ? state.Detail :
-                    ShortAction(task.Action);
-                var phase = !showCounts && state.Phase == RunPhase.Active ? "连点中" : PhaseText(state);
-                var count = showCounts ? (state.Holding ? "按住中" : state.Count + " 次") : phase;
-                var target = task.OutputTarget;
-                var destination = target == null ? "未绑定窗口" : target.Name;
-                var orbitCount = showCounts && !state.Holding ? CompactCount(state.Count) : count;
-                var detail = destination + " · " + count + (showCounts && state.Phase == RunPhase.Paused ? " · " + phase : "");
-                var lit = task.OutputActive;
-                if (lit && activeColors != null) activeColors.Add(Palette.Get(task.Color).Rim);
-                if (task.Orb.IsVisible)
-                {
-                    task.Orb.Display(keys, " · " + orbitCount, destination, state.Phase, detail);
-                    task.Orb.ShowOutputLight(lit, OutlineStrength);
-                }
-                if (hub.IsVisible) hub.DisplayProcess(i, keys, " · " + orbitCount, destination, state.Phase, detail,
-                    panel != null && panel.Task == task, lit ? OutlineStrength : 0);
+                groupRunning |= state.Running || state.PausedForEditing || state.PausedForSystem;
+                anyIdle |= !state.HasSession && !task.SkipGroupStart;
+                anySession |= state.HasSession;
+                if (showCounts) total += state.Count;
                 ProcessRow row;
-                if (!processRows.TryGetValue(task, out row)) continue;
-                var summary = keys + " · " + count + (showCounts && !state.Holding ? " · " + phase : "");
+                processRows.TryGetValue(task, out row);
+                var showOrb = task.Orb.IsVisible;
+                var visible = showOrb || showHub || row != null;
+                var target = state.HasSession ? task.RunningTarget : task.Target;
+                var checkRecovery = !hidden && !state.HasSession && target != null && (target.CanRecover || target.NeedsVisibilityCheck);
+                var checkOutline = !hidden && strength > 0 && !outlineDirty && !outlineChanged &&
+                    (state.Phase == RunPhase.Active || task.OutlinedOutput != IntPtr.Zero || task.OutlinedEditor != IntPtr.Zero ||
+                        (panel != null && panel.Task == task));
+                if (!visible && !checkRecovery && !checkOutline) continue;
+                var handle = target == null ? IntPtr.Zero : target.Window;
+                recoveryPending |= checkRecovery && (handle == IntPtr.Zero || target.NeedsVisibilityCheck);
+                if (checkOutline)
+                {
+                    var outputWindow = state.Phase == RunPhase.Active ? handle : IntPtr.Zero;
+                    var editorWindow = EditorShowsOtherTarget(task, state, target) ?
+                        (task.Target == target ? handle : task.Target.Window) : IntPtr.Zero;
+                    outlineChanged = outputWindow != task.OutlinedOutput || editorWindow != task.OutlinedEditor;
+                }
+                if (!visible) continue;
+                var keys = state.Phase == RunPhase.Active && state.Detail != null ? state.Detail :
+                    task.ActionLabel;
+                var unavailable = !state.HasSession && target != null && handle == IntPtr.Zero;
+                var visualPhase = unavailable ? RunPhase.Waiting : state.Phase;
+                var unavailableStatus = unavailable ? target.UnavailableStatus : null;
+                var phase = unavailableStatus ?? (!showCounts && state.Phase == RunPhase.Active ? "连点中" : PhaseText(state));
+                if (state.HasSession && task.Worker.RoundStopPending)
+                    phase = state.Phase == RunPhase.Paused ? phase + " · 本轮后停" : "本轮后停";
+                var labels = task.Labels;
+                labels.Update(keys, task.Name, target == null ? "未绑定窗口" : target.NameFor(handle), unavailableStatus, phase, state, showCounts);
+                var destination = labels.Destination;
+                var lit = state.Phase == RunPhase.Active && handle != IntPtr.Zero;
+                if (lit && outputEdge != null) activeColors.Add(Palette.Get(task.Color).Rim);
+                if (showOrb || showHub)
+                {
+                    if (showOrb)
+                    {
+                        task.Orb.Display(keys, labels.OrbitCount, destination, visualPhase, labels.Detail);
+                        task.Orb.ShowOutputLight(lit, strength);
+                    }
+                    if (showHub) hub.DisplayProcess(i, keys, labels.OrbitCount, destination, visualPhase, labels.Detail,
+                        panel != null && panel.Task == task, lit ? strength : 0);
+                }
+                if (row == null) continue;
+                var summary = labels.Summary;
                 if (row.Summary.Text != summary) row.Summary.Text = summary;
                 if (row.Target.Text != destination)
                 {
                     row.Target.Text = destination;
                     Glass.Hint(row.Target, destination);
                 }
-                var accessibleName = "编辑 " + keys + " · " + destination;
+                var accessibleName = labels.EditName;
                 if (AutomationProperties.GetName(row.Edit) != accessibleName)
                     AutomationProperties.SetName(row.Edit, accessibleName);
-                row.Summary.Foreground = state.Phase == RunPhase.Active || state.Phase == RunPhase.Complete ? Glass.Green :
-                    state.Phase == RunPhase.Waiting || state.Phase == RunPhase.Delay ? Glass.Gold :
-                    state.Phase == RunPhase.Paused ? Glass.Muted : Glass.Ink;
-                var control = state.PausedForEditing ? "保持暂停" : state.Phase == RunPhase.Paused ? "继续" :
+                row.Summary.Foreground = visualPhase == RunPhase.Active || visualPhase == RunPhase.Complete ? Glass.Green :
+                    visualPhase == RunPhase.Waiting || visualPhase == RunPhase.Delay ? Glass.Gold :
+                    visualPhase == RunPhase.Paused ? Glass.Muted : Glass.Ink;
+                var control = state.PausedForEditing || state.PausedForSystem ? "保持暂停" : state.Phase == RunPhase.Paused ? "继续" :
                     state.Running ? "暂停" : task.Target == null ? "选窗口" : "开始";
                 if ((string)row.Toggle.Content != control) row.Toggle.Content = control;
             }
-            if (hub.IsVisible) hub.Display("", "", tasks.Count == 0 ? "添加一枚连点" : "输出进程", RunPhase.Idle);
+            if (showHub) hub.Display("", "", tasks.Count == 0 ? "添加一枚连点" : "输出进程", RunPhase.Idle);
             if (outputEdge != null)
             {
-                if (activeColors.Count > 0) outputEdge.SetColors(activeColors.ToArray());
-                outputEdge.SetLit(activeColors.Count > 0 && OutlineStrength > 0, OutlineStrength);
+                if (activeColors.Count > 0) outputEdge.SetColors(activeColors);
+                outputEdge.SetLit(activeColors.Count > 0 && strength > 0, strength);
             }
             if (statusStart != null)
             {
-                statusStart.IsEnabled = Running || tasks.Any(task => !task.Worker.State.HasSession);
-                var label = Running ? "停止全部" : statusStart.IsEnabled ? "开始全部" : "全部已暂停";
+                statusStart.IsEnabled = groupRunning || anyIdle;
+                var label = groupRunning ? "停止全部" : statusStart.IsEnabled ? "开始全部" :
+                    anySession ? "全部已暂停" : "暂无参与启动的任务";
                 if ((string)statusStart.Content != label) statusStart.Content = label;
             }
             if (panel != null) panel.Refresh();
-            if (clock.ElapsedMilliseconds - trayRefresh > 500)
+            if (outlineChanged) QueueOutlineLayout();
+            UpdateRefreshTimers(anySession, recoveryPending);
+            UpdateTray(groupRunning, showCounts, total);
+        }
+
+        private void UpdateRefreshTimers(bool anySession, bool recoveryPending)
+        {
+            var active = anySession || panel != null || status != null || locator != null;
+            var needsRefresh = active || expanded || packing || tracking != null || retiring.Count != 0 || outlines.Count != 0 ||
+                foregroundHook == IntPtr.Zero || surfaceHook == IntPtr.Zero || lifecycleHook == IntPtr.Zero;
+            if (!hidden && !exiting && !disposed && needsRefresh)
             {
-                trayRefresh = clock.ElapsedMilliseconds;
-                var output = showCounts ? "已发送 " + total + " 次" : "连点中";
-                tray.Text = hidden ? Brand + " · 单击显示" : Running ? Brand + " · " + output : Brand + " · 连点器";
+                var interval = active ? ActiveUiPulse : IdleUiPulse;
+                if (frames.Interval != interval) frames.Interval = interval;
+                frames.Start();
             }
+            else frames.Stop();
+            if (!hidden && !exiting && !disposed && recoveryPending) targetRecovery.Start();
+            else targetRecovery.Stop();
         }
 
-        private static string ShortAction(string action)
+        private void UpdateTray(bool groupRunning, bool showCounts, long total)
         {
-            var first = action.Split('；', ';')[0].Trim();
-            if (first.Length > 16) first = first.Substring(0, 15) + "…";
-            return first.Length == 0 ? "未设置动作" : first;
-        }
-
-        private static string CompactCount(long count)
-        {
-            if (count < 1000) return count.ToString(CultureInfo.InvariantCulture) + " 次";
-            if (count >= 1000000000000L) return count.ToString("0.#e0", CultureInfo.InvariantCulture);
-            var divisor = count >= 100000000L ? 100000000L : count >= 10000 ? 10000L : 1000L;
-            var unit = divisor == 100000000L ? "亿" : divisor == 10000 ? "万" : "千";
-            var value = (decimal)count / divisor;
-            return value.ToString(value < 100 ? "0.#" : "0", CultureInfo.InvariantCulture) + unit;
+            var count = !hidden && groupRunning && showCounts;
+            var now = clock.ElapsedMilliseconds;
+            if (count && trayShowsCount && now - trayRefresh <= 500) return;
+            trayShowsCount = count;
+            trayRefresh = now;
+            var text = hidden ? Brand + " · 单击显示" : !groupRunning ? Brand + " · 连点器" :
+                count ? Brand + " · 已发送 " + total + " 次" : Brand + " · 连点中";
+            if (tray.Text != text) tray.Text = text;
         }
 
         private static string PhaseText(RunState state)
@@ -2104,43 +3882,58 @@ namespace GlassClicker
                 case RunPhase.Active: return "运行中";
                 case RunPhase.Delay: return "等待启动";
                 case RunPhase.Waiting: return state.Detail ?? "等待恢复";
-                case RunPhase.Paused: return state.PausedForEditing ? "调试暂停" : "已暂停";
+                case RunPhase.Paused: return state.PausedForSystem ? "系统暂停" : state.PausedForEditing ? "调试暂停" : "已暂停";
                 case RunPhase.Complete: return state.Detail ?? "已完成";
-                case RunPhase.Stopped: return "已停止";
+                case RunPhase.Stopped: return state.Detail ?? "已停止";
                 default: return "待启动";
             }
+        }
+
+        private bool EditorShowsOtherTarget(ClickTask task, RunState state, TargetBinding outputTarget)
+        {
+            return panel != null && panel.Task == task && task.Target != null && (!state.HasSession || task.Target != outputTarget);
         }
 
         private void UpdateOutlines()
         {
             if (OutlineStrength == 0) return;
-            var groups = new Dictionary<IntPtr, List<int>>();
+            foreach (var colors in outlineGroups.Values)
+            {
+                colors.Clear();
+                outlineColors.Push(colors);
+            }
+            outlineGroups.Clear();
             foreach (var task in tasks)
             {
-                var target = task.OutputTarget;
-                if (task.OutputActive) AddOutlineColor(groups, target.Window, task.Color);
-                if (panel != null && panel.Task == task && task.Target != null &&
-                    (!task.Worker.State.HasSession || task.Target != target))
-                    AddOutlineColor(groups, task.Target.Window, task.Color);
+                var state = task.Worker.State;
+                var target = state.HasSession ? task.RunningTarget : task.Target;
+                task.OutlinedOutput = state.Phase == RunPhase.Active && target != null ? target.Window : IntPtr.Zero;
+                task.OutlinedEditor = EditorShowsOtherTarget(task, state, target) ? task.Target.Window : IntPtr.Zero;
+                AddOutlineColor(task.OutlinedOutput, task.Color);
+                AddOutlineColor(task.OutlinedEditor, task.Color);
             }
-            if (locatorTask != null) AddOutlineColor(groups, pointedWindow, locatorTask.Color);
-            foreach (var handle in outlines.Keys.Where(handle => !groups.ContainsKey(handle)).ToArray())
+            if (locatorTask != null) AddOutlineColor(pointedWindow, locatorTask.Color);
+            retiredOutlines.Clear();
+            foreach (var handle in outlines.Keys)
+                if (!outlineGroups.ContainsKey(handle)) retiredOutlines.Add(handle);
+            foreach (var handle in retiredOutlines)
             {
                 outlines[handle].Dispose(); outlines.Remove(handle);
             }
-            foreach (var entry in groups)
+            foreach (var entry in outlineGroups)
             {
                 WindowOutline outline;
                 if (!outlines.TryGetValue(entry.Key, out outline)) outlines.Add(entry.Key, outline = new WindowOutline(entry.Key));
-                outline.Layout(entry.Value.ToArray(), OutlineStrength);
+                outline.Layout(entry.Value, OutlineStrength);
             }
         }
 
-        private static void AddOutlineColor(Dictionary<IntPtr, List<int>> groups, IntPtr handle, int color)
+        private void AddOutlineColor(IntPtr handle, int color)
         {
             if (handle == IntPtr.Zero) return;
             List<int> colors;
-            if (!groups.TryGetValue(handle, out colors)) groups.Add(handle, colors = new List<int>());
+            if (!outlineGroups.TryGetValue(handle, out colors))
+                outlineGroups.Add(handle, colors = outlineColors.Count == 0 ? new List<int>() : outlineColors.Pop());
             if (!colors.Contains(color)) colors.Add(color);
         }
 
@@ -2148,6 +3941,8 @@ namespace GlassClicker
         {
             foreach (var outline in outlines.Values) outline.Dispose();
             outlines.Clear();
+            movedOutlines.Clear();
+            foreach (var task in tasks) task.OutlinedOutput = task.OutlinedEditor = IntPtr.Zero;
         }
 
         private void ShowWindow(GlassWindow window, ScreenPoint position, bool clamp = true)
@@ -2261,11 +4056,13 @@ namespace GlassClicker
         {
             if (exiting) return;
             exiting = true;
+            ClearRepeatPause();
+            if (repeatNoticeTimer != null) repeatNoticeTimer.Stop();
             // Low-level hooks must leave before this dispatcher saves files or shuts down.
             MousePressWatch.DetachAll();
             OverlayInput.CommitPending();
             if (panel != null && panel.IsKeyboardFocusWithin) Keyboard.ClearFocus();
-            StopAll();
+            StopAll(RunEnd.ApplicationClosed);
             if (settingsSaveTimer.IsEnabled) SaveSettings();
             RememberCurrentLayout();
             HideOrbs();
@@ -2276,21 +4073,43 @@ namespace GlassClicker
         {
             if (disposed) return;
             disposed = true;
+            ClearRepeatPause();
+            StopAll(RunEnd.ApplicationClosed);
+            app.SessionEnding -= SessionEnding;
+            SystemParameters.StaticPropertyChanged -= DesktopPropertyChanged;
+            if (watchingDisplayEvents) SystemEvents.DisplaySettingsChanged -= DisplaySettingsChanged;
+            displayRecovery.Stop();
+            UpdateSystemMonitoring(false);
             MousePressWatch.DetachAll();
+            repeatHandbacks.Clear();
+            repeatHandbackWatch = null;
             OverlayInput.CommitPending();
-            StopAll(); frames.Stop(); locatorPreview.Stop(); SetRendering(false); ReleaseShortcut();
+            frames.Stop(); locatorPreview.Stop(); SetRendering(false); ReleaseShortcut();
+            targetRecovery.Stop();
+            layoutSaveTimer.Stop();
+            undoTimer.Stop();
+            hotkeyWatch.Stop();
+            ReleaseExtraShortcuts();
             if (settingsSaveTimer.IsEnabled) SaveSettings();
             if (emergencyRegistered) UnregisterHotKey(messages.Handle, EmergencyKeyId);
             if (guide != null) guide.Close();
+            if (repeatSuggestion != null) repeatSuggestion.Close();
+            if (diagnosticsWindow != null) diagnosticsWindow.Close();
+            if (repeatSuggestionsDialog != null) repeatSuggestionsDialog.Close();
             if (settingsDialog != null) settingsDialog.Close();
             var wait = Stopwatch.StartNew();
             foreach (var task in tasks) task.Worker.WaitForStop(Math.Max(0, 350 - (int)wait.ElapsedMilliseconds));
             foreach (var worker in retiring) worker.WaitForStop(Math.Max(0, 350 - (int)wait.ElapsedMilliseconds));
             if (foregroundHook != IntPtr.Zero) UnhookWinEvent(foregroundHook);
-            if (locationHook != IntPtr.Zero) UnhookWinEvent(locationHook);
+            if (surfaceHook != IntPtr.Zero) UnhookWinEvent(surfaceHook);
+            if (lifecycleHook != IntPtr.Zero) UnhookWinEvent(lifecycleHook);
             Arm(null);
             trayMenu.IsOpen = false;
-            tray.Visible = false; tray.Dispose(); icon.Dispose(); messages.Dispose();
+            if (repeatNoticeTimer != null) repeatNoticeTimer.Stop();
+            tray.Visible = false;
+            tray.Dispose();
+            if (repeatNoticeIcon != null) repeatNoticeIcon.Dispose();
+            icon.Dispose(); messages.Dispose();
         }
 
         private sealed class Motion
@@ -2304,6 +4123,7 @@ namespace GlassClicker
 
         private sealed class ProcessRow
         {
+            public Border Card;
             public TextBlock Summary, Target;
             public Button Edit, Toggle;
         }

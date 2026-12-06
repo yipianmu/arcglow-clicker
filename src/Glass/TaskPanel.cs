@@ -17,8 +17,8 @@ namespace GlassClicker
     {
         private readonly Workbench host;
         private readonly ClickTask task;
-        private readonly TextBlock targetName, message;
-        private readonly Button tracking, shortcut, overlayKey, bind, start, stop, record;
+        private readonly TextBlock targetName, message, heading;
+        private readonly Button tracking, shortcut, overlayKey, bind, start, stop, record, editAction, chooseTarget;
         private readonly FrameworkElement actionCheck;
         private readonly Border targetTile;
         private readonly StackPanel interval;
@@ -26,9 +26,14 @@ namespace GlassClicker
         private readonly EdgeLight edge;
         private Action updateIntervalField;
         private bool binding, captureSuspendsShortcut;
+        private GlassWindow actionWindow, targetWindow;
+        private string lastBindingHint, messageText;
+        private bool messageImportant;
         public readonly Border Card;
         public readonly Button LocateButton;
         public ClickTask Task { get { return task; } }
+        public bool ActionEditing { get { return actionWindow is ActionEditor; } }
+        public bool WindowPicking { get { return targetWindow is WindowPicker; } }
 
         public TaskPanel(Workbench host, ClickTask task) : base("连点器 · 编辑连点", 359, 376, true)
         {
@@ -47,7 +52,9 @@ namespace GlassClicker
 
             var header = Columns(new GridLength(1, GridUnitType.Star), new GridLength(9), new GridLength(35), new GridLength(6), new GridLength(58));
             header.Background = Brushes.Transparent;
-            Glass.On(header, Glass.Text("连点设置", 18, Glass.Ink, true), 0, 0);
+            heading = Glass.Text(task.Name ?? "连点设置", 18, Glass.Ink, true);
+            heading.TextTrimming = TextTrimming.CharacterEllipsis;
+            Glass.On(header, heading, 0, 0);
             DragBy(header, position => host.EditorMoved(this, position));
             var add = Glass.Button("＋");
             add.FontSize = 18; add.Padding = new Thickness(0); Glass.Hint(add, "添加一枚连点");
@@ -62,8 +69,9 @@ namespace GlassClicker
             body.Children.Add(header);
 
             body.Children.Add(Label("连点键", 9));
-            var action = Columns(new GridLength(1, GridUnitType.Star), new GridLength(7), new GridLength(65));
-            bind = Glass.Button(task.Action, Glass.White);
+            var action = Columns(new GridLength(1, GridUnitType.Star), new GridLength(7), new GridLength(56),
+                new GridLength(7), new GridLength(56));
+            bind = Glass.Button(DisplayAction(task.ParsedAction.Text), Glass.White);
             bind.Height = 34; bind.BorderBrush = Glass.MutedLine; bind.BorderThickness = new Thickness(1);
             bind.Click += (sender, args) => BeginBinding();
             Glass.On(action, bind, 0, 0);
@@ -76,51 +84,73 @@ namespace GlassClicker
             Glass.On(action, actionCheck, 0, 0);
             record = Glass.Button("录制"); record.Height = 34;
             record.Click += (sender, args) => Record(false, value => SetAction(value, "已录制动作"));
-            Glass.On(action, record, 0, 2); body.Children.Add(action);
+            editAction = Glass.Button("编辑"); editAction.Height = 34;
+            AutomationProperties.SetName(editAction, "编辑动作序列");
+            editAction.Click += (sender, args) => EditAction();
+            Glass.On(action, record, 0, 2); Glass.On(action, editAction, 0, 4);
+            body.Children.Add(action);
 
             var times = Columns(new GridLength(1, GridUnitType.Star), new GridLength(8), new GridLength(1, GridUnitType.Star));
             times.Margin = new Thickness(0, 8, 0, 0);
             interval = Labeled("发送间隔", Number(task.Interval, null, RepeatTiming.MinimumInterval,
-                RepeatTiming.MaximumInterval, "ms", isInterval: true));
+                RepeatTiming.MaximumInterval, "ms", "发送间隔", isInterval: true));
             RefreshIntervalDisplay();
             Glass.On(times, interval, 0, 0);
-            var delay = Labeled("启动延时", Number(task.Delay, value => task.Delay = value, 0, 600000, "ms"));
+            var delay = Labeled("启动延时", Number(task.Delay, value => task.Delay = value, 0, RepeatTiming.MaximumDelay, "ms", "启动延时"));
             Glass.On(times, delay, 0, 2);
             body.Children.Add(times);
 
             var modes = Columns(new GridLength(1, GridUnitType.Star), new GridLength(8), new GridLength(1, GridUnitType.Star));
             modes.Margin = new Thickness(0, 8, 0, 0);
-            hold = new ModeTrack(Number(task.Hold, value => task.Hold = value, 0, 60000, "ms", true),
+            hold = new ModeTrack(Number(task.Hold, value => { task.Hold = value; UpdateHold(); },
+                0, RepeatTiming.MaximumHold, "ms", "按住时长", true),
                 "长按", "持续按住", "持续按住直到停止", "改回按指定时长");
             hold.Toggle.Click += (sender, args) =>
             {
                 task.ContinuousHold = !task.ContinuousHold;
                 RefreshModes(true);
+                UpdateHold();
                 host.ScheduleLayoutSave();
             };
-            repeat = new ModeTrack(Number(task.Count, value => task.Count = value, 1, 9999999, "", true),
+            repeat = new ModeTrack(Number(task.Count, value => { task.Count = value; UpdateLimit(); },
+                1, RepeatTiming.MaximumCount, "", "重复次数", true),
                 "∞", "∞", "改为无限循环", "改为指定次数");
             repeat.Toggle.Click += (sender, args) =>
             {
                 task.Infinite = !task.Infinite;
                 RefreshModes(true);
+                UpdateLimit();
                 host.ScheduleLayoutSave();
             };
             Glass.On(modes, Labeled("按住时长", hold), 0, 0);
             Glass.On(modes, Labeled("重复", repeat), 0, 2);
             body.Children.Add(modes);
 
-            targetTile = Glass.Tile("#F3F4F6", 11, new Thickness(10, 5, 6, 5));
+            targetTile = Glass.Tile("#F3F4F6", 10, new Thickness(6, 5, 6, 5));
             targetTile.BorderThickness = new Thickness(1);
             targetTile.Margin = new Thickness(0, 10, 0, 0);
-            var targetGrid = Columns(new GridLength(1, GridUnitType.Star), new GridLength(7), GridLength.Auto, new GridLength(5), GridLength.Auto);
+            var targetGrid = Columns(new GridLength(1, GridUnitType.Star), new GridLength(6), GridLength.Auto, new GridLength(6), GridLength.Auto);
             var targetLines = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             targetLines.Children.Add(Glass.Text("当前窗口", 10, Glass.Muted));
             targetName = Glass.Text("", 11.5, Glass.Ink, true); targetName.TextTrimming = TextTrimming.CharacterEllipsis;
             targetLines.Children.Add(targetName);
-            Glass.On(targetGrid, targetLines, 0, 0);
+            chooseTarget = Glass.Button("", Glass.White);
+            chooseTarget.Padding = new Thickness(8, 0, 8, 0);
+            chooseTarget.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            var targetContent = Columns(new GridLength(1, GridUnitType.Star), new GridLength(6), new GridLength(10));
+            Glass.On(targetContent, targetLines, 0, 0);
+            Glass.On(targetContent, Glass.LineIcon("M1 2 L5 6 L9 2", Glass.Muted, 9, 6, 1.4), 0, 2);
+            chooseTarget.Content = targetContent;
+            AutomationProperties.SetName(chooseTarget, "从窗口列表选择");
+            chooseTarget.Click += (sender, args) => ChooseWindowFromList();
+            Glass.On(targetGrid, chooseTarget, 0, 0);
             tracking = Glass.Button("自动识别", Glass.White); tracking.Height = 27;
             tracking.Click += (sender, args) => host.ToggleTracking(task);
+            var targetMenu = new QuickMenu();
+            targetMenu.Add("从窗口列表选择", "M2 3 H12 M2 7 H12 M2 11 H12", ChooseWindowFromList);
+            var unbind = targetMenu.Add("解除窗口绑定", "M3 3 L11 11 M11 3 L3 11", () => host.UnbindTarget(task));
+            targetMenu.Opened += (sender, args) => unbind.IsEnabled = task.Target != null;
+            tracking.ContextMenu = targetMenu;
             LocateButton = Glass.Button("", Glass.White);
             LocateButton.Width = 31; LocateButton.Height = 27; LocateButton.Padding = new Thickness(0);
             LocateButton.Content = Glass.Crosshair(palette.Marker, 15);
@@ -137,6 +167,16 @@ namespace GlassClicker
             message = Glass.Text("", 10, Glass.Muted); message.TextTrimming = TextTrimming.CharacterEllipsis;
             message.Height = 19; message.Margin = new Thickness(1, 1, 0, 0); body.Children.Add(message);
             start = Glass.Button("开始这枚", Glass.Primary, Brushes.White); start.Height = 33;
+            var trialMenu = new QuickMenu();
+            var trial = trialMenu.Add("立即试跑一轮", "M4 2 L12 7 L4 12 Z", () => host.StartTrial(task));
+            var schedule = trialMenu.Add("预约启动…", "M7 1 A6 6 0 1 1 6.9 1 M7 3 V7 L10 9", () => host.ScheduleStart(task, this));
+            trialMenu.Add("运行记录", "M2 2 H12 V12 H2 Z M4 8 L6 6 L8 9 L10 4", () => host.ShowDiagnostics(this));
+            trialMenu.Opened += (sender, args) =>
+            {
+                trial.IsEnabled = task.Target != null && !task.Worker.State.HasSession;
+                schedule.IsEnabled = trial.IsEnabled && !FullscreenOverlay;
+            };
+            start.ContextMenu = trialMenu;
             start.Click += (sender, args) =>
             {
                 if (task.Target == null && !task.Worker.State.HasSession) host.ChooseWindow(task);
@@ -177,10 +217,18 @@ namespace GlassClicker
             Glass.On(tools, shortcut, 0, 4); Glass.On(tools, overlayKey, 0, 6);
             body.Children.Add(tools);
 
-            bind.Content = DisplayAction(task.Action);
+            bind.Content = DisplayAction(task.ParsedAction.Text);
             PreviewKeyDown += BindKey;
             PreviewMouseDown += BindMouse;
+            bind.PreviewMouseWheel += (sender, args) =>
+            {
+                var key = PointerAction.Wheel(args.Delta);
+                if (!binding || key == 0) return;
+                args.Handled = true;
+                EndBinding(key);
+            };
             bind.LostKeyboardFocus += (sender, args) => { if (binding) EndBinding(null); };
+            Closing += (sender, args) => CaptureChildViews();
             Closed += (sender, args) => { if (binding) EndBinding(null); };
             foreach (var control in new[] { record, shortcut, hold.Toggle })
                 ToolTipService.SetShowOnDisabled(control, true);
@@ -190,31 +238,62 @@ namespace GlassClicker
 
         public void Refresh()
         {
-            targetName.Text = task.Target == null ? "未选择" : task.Target.Name;
-            Glass.Hint(targetName, task.Target == null ? null : task.Target.Name);
-            tracking.Content = task.Tracking ? "取消选择" : FullscreenOverlay ? "用全屏窗口" :
-                task.Target == null ? "选择窗口" : task.Target.Window == IntPtr.Zero ? "重新选窗" : "更换窗口";
-            Glass.Hint(tracking, FullscreenOverlay ? "以当前全屏窗口为目标" : "点这里，再点要控制的窗口");
+            var state = task.Worker.State;
+            heading.Text = task.Name ?? "连点设置";
+            Glass.Hint(heading, task.Name);
+            var target = task.Target;
+            var boundWindow = target == null ? IntPtr.Zero : target.Window;
+            var destination = target == null ? null : target.NameFor(boundWindow);
+            if (target != null && boundWindow == IntPtr.Zero) destination = target.UnavailableStatus + " · " + destination;
+            if (targetName.Text != (destination ?? "未选择")) targetName.Text = destination ?? "未选择";
+            Glass.Hint(targetName, destination);
+            tracking.Content = task.Tracking ? "取消点选" : FullscreenOverlay ? "用全屏窗口" : "点选窗口";
+            Glass.Hint(tracking, FullscreenOverlay ? "以当前全屏窗口为目标" : "在桌面点选目标窗口");
             targetTile.BorderBrush = task.Tracking ? Palette.Get(task.Color).Marker : Brushes.Transparent;
             shortcut.Content = host.ShortcutText;
             shortcut.Foreground = host.ShortcutAvailable ? Glass.Blue : Glass.Gold;
             var hideLabel = host.OverlayKeyText == null ? "隐藏" : "隐藏 " + host.OverlayKeyText;
             if (!Equals(overlayKey.Content, hideLabel)) overlayKey.Content = hideLabel;
-            var state = task.Worker.State;
-            var showRim = task.OutputActive || !state.HasSession && task.Target != null && task.Target.Window != IntPtr.Zero;
+            var shownWindow = state.HasSession && task.RunningTarget != target && task.RunningTarget != null ?
+                task.RunningTarget.Window : boundWindow;
+            var showRim = (state.Phase == RunPhase.Active || !state.HasSession) && shownWindow != IntPtr.Zero;
             edge.SetLit(host.OutlineStrength > 0 && showRim, host.OutlineStrength);
-            start.Content = state.PausedForEditing ? "保持暂停" : state.Phase == RunPhase.Paused ? "继续这枚" : state.Running ? "暂停这枚" :
-                task.Tracking ? "等待选择窗口" : task.Target == null ? "先选择窗口" :
-                task.Target.Window == IntPtr.Zero ? "重新选择窗口" : "开始这枚";
+            var automaticPause = state.PausedForEditing || state.PausedForSystem;
+            start.Content = automaticPause ? "保持暂停" : state.Phase == RunPhase.Paused ? "继续这枚" : state.Running ? "暂停这枚" :
+                task.Tracking ? "等待选择窗口" : target == null ? "先选择窗口" :
+                boundWindow == IntPtr.Zero ? "重新选择窗口" : "开始这枚";
             start.IsEnabled = state.HasSession || !task.Tracking;
             stop.Visibility = state.HasSession ? Visibility.Visible : Visibility.Collapsed;
-            Glass.Hint(start, state.PausedForEditing ? "将调试暂停改为手动暂停" :
-                state.Phase == RunPhase.Paused ? "从当前进度继续" : state.Running ? "暂停并保留当前次数" : null);
-            record.IsEnabled = shortcut.IsEnabled = !FullscreenOverlay;
-            Glass.Hint(record, FullscreenOverlay ? "在窗口模式下录制键盘动作" : "录制一串动作");
+            Glass.Hint(start, automaticPause ? "切换为手动暂停，恢复后继续保留暂停" :
+                state.Phase == RunPhase.Paused ? "从当前进度继续" : state.Running ? "暂停并保留当前次数" :
+                task.Target == null ? null : "右键可试跑一轮或预约启动");
+            chooseTarget.IsEnabled = editAction.IsEnabled = record.IsEnabled = shortcut.IsEnabled = !FullscreenOverlay;
+            Glass.Hint(record, FullscreenOverlay ? "在窗口模式下录制键盘动作" : "录制键盘、鼠标和滚轮动作");
+            Glass.Hint(editAction, FullscreenOverlay ? "在窗口模式下编辑动作" : "输入、粘贴或检查完整动作序列");
             Glass.Hint(shortcut, FullscreenOverlay ? "在窗口模式下修改快捷键" : host.ShortcutAvailable ?
                 "设置开始或停止全部的快捷键" : host.ShortcutText + " 正被占用，点击可重新录入");
-            Glass.Hint(bind, "单击后按键，或再点一下鼠标按键");
+            if (lastBindingHint != task.Action)
+            {
+                lastBindingHint = task.Action;
+                Glass.Hint(bind, task.Action + "\n单击后按键、点鼠标或拨动滚轮");
+            }
+            var runDetail = state.Phase == RunPhase.Waiting || state.Phase == RunPhase.Stopped || state.Phase == RunPhase.Complete ||
+                state.PausedForSystem ?
+                state.Detail : null;
+            if (state.Phase == RunPhase.Delay && state.WakeAt > 0)
+            {
+                var remaining = (state.WakeAt - Stopwatch.GetTimestamp()) / (double)Stopwatch.Frequency;
+                if (remaining >= 60)
+                {
+                    var span = TimeSpan.FromSeconds(Math.Ceiling(remaining));
+                    runDetail = "将在 " + ((int)span.TotalHours).ToString("00", CultureInfo.InvariantCulture) +
+                        span.ToString("\\:mm\\:ss", CultureInfo.InvariantCulture) + " 后启动";
+                }
+                else if (remaining >= .1)
+                    runDetail = "将在 " + (Math.Ceiling(remaining * 10) / 10).ToString("0.0", CultureInfo.CurrentCulture) + " 秒后启动";
+            }
+            if (messageImportant || task.Tracking) runDetail = null;
+            ShowStatusMessage(runDetail ?? messageText, messageImportant || runDetail != null && state.Phase != RunPhase.Complete);
             LocatorShown(host.LocatorVisible);
         }
 
@@ -226,7 +305,14 @@ namespace GlassClicker
 
         public void ShowMessage(string text, bool important = false)
         {
-            message.Text = text ?? "";
+            messageText = text;
+            messageImportant = important;
+            ShowStatusMessage(text, important);
+        }
+
+        private void ShowStatusMessage(string text, bool important)
+        {
+            if (message.Text != (text ?? "")) message.Text = text ?? "";
             Glass.Hint(message, text);
             message.Foreground = important ? Glass.Gold : Glass.Muted;
         }
@@ -244,14 +330,29 @@ namespace GlassClicker
 
         private void RefreshModes(bool animation)
         {
-            var canHold = ActionSequence.Parse(task.Action).Steps.Length == 1;
+            var canHold = task.ParsedAction.CanHold;
             if (!canHold) task.ContinuousHold = false;
             hold.SetMode(task.ContinuousHold, animation);
             hold.Toggle.IsEnabled = canHold;
-            if (!canHold) Glass.Hint(hold.Toggle, "持续按住适用于单个动作或组合键");
+            if (!canHold) Glass.Hint(hold.Toggle, "持续按住适用于单个按键或可按住的组合键");
             repeat.SetMode(task.Infinite, animation);
             repeat.IsEnabled = interval.IsEnabled = !task.ContinuousHold;
             repeat.Opacity = interval.Opacity = task.ContinuousHold ? .46 : 1;
+        }
+
+        private void UpdateHold()
+        {
+            int duration;
+            if (Int32.TryParse(task.Hold, NumberStyles.None, CultureInfo.InvariantCulture, out duration))
+                task.Worker.SwitchHold(duration, task.ContinuousHold);
+        }
+
+        private void UpdateLimit()
+        {
+            long limit;
+            if (task.Infinite) task.Worker.SwitchLimit(0);
+            else if (Int64.TryParse(task.Count, NumberStyles.None, CultureInfo.InvariantCulture, out limit))
+                task.Worker.SwitchLimit(limit);
         }
 
         private static void MoveRepeat(IAnimatable element, DependencyProperty property, double to, bool animate)
@@ -280,11 +381,12 @@ namespace GlassClicker
             host.SuspendShortcut();
             captureSuspendsShortcut = true;
             actionCheck.BeginAnimation(OpacityProperty, null);
-            bind.Content = "按键或点一下鼠标";
+            bind.Content = "按键、点鼠标或滚轮";
             if (FocusProtected)
             {
                 if (!OverlayInput.Begin(this, bind, (key, mods) => key != 0 && !ActionSequence.IsModifier(key) &&
-                    (mods & ModifierKeys.Windows) == 0, (key, mods) => EndBinding(key == 0x1B ? (int?)null : key, mods),
+                    (mods & ModifierKeys.Windows) == 0 && !(key == 9 && (mods & ModifierKeys.Alt) != 0),
+                    (key, mods) => EndBinding(key == 0x1B ? (int?)null : key, mods),
                     commit => EndBinding(null))) bind.Content = "点一下鼠标按键";
                 return;
             }
@@ -315,8 +417,7 @@ namespace GlassClicker
             OverlayInput.ConfirmOutside(this, source);
             if (!binding) return;
             if (!OverlayInput.IsWithin(source, bind)) { EndBinding(null); return; }
-            int key = args.ChangedButton == MouseButton.Left ? -1 : args.ChangedButton == MouseButton.Right ? -2 :
-                args.ChangedButton == MouseButton.Middle ? -3 : 0;
+            var key = PointerAction.Button(args.ChangedButton);
             if (key == 0) return;
             args.Handled = true;
             EndBinding(key);
@@ -339,33 +440,120 @@ namespace GlassClicker
                 catch (FormatException error) { ShowMessage(error.Message, true); }
             }
             else ShowMessage("");
-            bind.Content = DisplayAction(task.Action);
+            bind.Content = DisplayAction(task.ParsedAction.Text);
         }
 
         private void SetAction(string action, string feedback)
         {
-            host.SetAction(task, ActionSequence.Parse(action));
-            bind.Content = DisplayAction(task.Action);
+            SetAction(ActionSequence.Parse(action), feedback);
+        }
+
+        private void SetAction(ActionSequence action, string feedback)
+        {
+            host.SetAction(task, action);
+            bind.Content = DisplayAction(task.ParsedAction.Text);
             RefreshModes(true);
             actionCheck.BeginAnimation(OpacityProperty, Confirmation(true));
             ShowMessage(feedback);
         }
 
+        public void EditAction()
+        {
+            if (FullscreenOverlay || ReturnToOpenDialog()) return;
+            OverlayInput.End(this, true);
+            EndBinding(null);
+            var foreground = new ForegroundReturn();
+            var restored = task.ActionDraft;
+            if (restored != null && restored.StartingAction != task.Action) restored = null;
+            var editor = new ActionEditor(this, task.Action, action =>
+            {
+                if (IsVisible) SetAction(action, "已保存动作");
+            }, restored, capturing =>
+            {
+                if (capturing) host.SuspendShortcut();
+                else host.ResumeShortcut();
+            }, sequence => host.StartDraftTrial(task, sequence), worker => host.StopDraftTrial(worker));
+            task.ActionDraft = null;
+            actionWindow = editor;
+            host.SuspendShortcut(false);
+            editor.Closed += (sender, args) =>
+            {
+                actionWindow = null;
+                host.ResumeShortcut(false);
+                foreground.Dispose();
+            };
+            try { editor.Show(); }
+            catch
+            {
+                actionWindow = null;
+                host.ResumeShortcut(false);
+                foreground.Dispose();
+                throw;
+            }
+        }
+
+        public void ChooseWindowFromList()
+        {
+            if (FullscreenOverlay || ReturnToOpenDialog()) return;
+            OverlayInput.End(this, true);
+            EndBinding(null);
+            var foreground = new ForegroundReturn();
+            var picker = new WindowPicker(this, target => host.SelectWindowFromList(task, target),
+                task.Target == null ? IntPtr.Zero : task.Target.Window, task.WindowSearch);
+            task.WindowSearch = null;
+            targetWindow = picker;
+            host.SuspendShortcut(false);
+            picker.Closed += (sender, args) =>
+            {
+                targetWindow = null;
+                host.ResumeShortcut(false);
+                foreground.Dispose();
+            };
+            try { picker.Show(); }
+            catch
+            {
+                targetWindow = null;
+                host.ResumeShortcut(false);
+                foreground.Dispose();
+                throw;
+            }
+        }
+
+        public void CaptureChildViews()
+        {
+            var action = actionWindow as ActionEditor;
+            if (action != null) task.ActionDraft = action.CaptureView();
+            var picker = targetWindow as WindowPicker;
+            if (picker != null) task.WindowSearch = picker.CaptureView();
+        }
+
         private void Record(bool hotkey, Action<string> apply)
         {
-            if (FullscreenOverlay) return;
+            if (FullscreenOverlay || ReturnToOpenDialog()) return;
             OverlayInput.End(this, true);
+            EndBinding(null);
             host.SuspendShortcut();
             try
             {
                 var capture = new RecordPanel(this, hotkey, host.ShortcutText);
+                actionWindow = capture;
                 capture.OpenPassively(value =>
                 {
+                    actionWindow = null;
                     host.ResumeShortcut();
                     if (value != null && IsVisible) apply(value);
                 });
             }
-            catch { host.ResumeShortcut(); throw; }
+            catch { actionWindow = null; host.ResumeShortcut(); throw; }
+        }
+
+        private bool ReturnToOpenDialog()
+        {
+            var dialog = actionWindow ?? targetWindow;
+            if (dialog == null) return false;
+            if (dialog.FocusProtected) dialog.RaiseWithoutFocus();
+            else dialog.Activate();
+            return true;
         }
 
         private static TextBlock Label(string label, int margin)
@@ -375,7 +563,7 @@ namespace GlassClicker
             return text;
         }
 
-        private FrameworkElement Number(string value, Action<string> changed, decimal minimum, decimal maximum, string unit,
+        private FrameworkElement Number(string value, Action<string> changed, decimal minimum, decimal maximum, string unit, string label,
             bool integrated = false, bool isInterval = false)
         {
             var surface = Glass.Tile(integrated ? "#00000000" : "#FFFFFF", 9, new Thickness(4, 0, 4, 0));
@@ -383,7 +571,9 @@ namespace GlassClicker
             surface.Height = 34; surface.BorderBrush = restingBorder; surface.BorderThickness = new Thickness(1);
             var field = new TextBox { Text = value, Foreground = Glass.Ink, Background = Brushes.Transparent,
                 BorderThickness = new Thickness(0), FontSize = 12.5, FontFamily = Glass.Font, VerticalContentAlignment = VerticalAlignment.Center,
-                MaxLength = isInterval ? 9 : 7, Padding = new Thickness(4, 0, unit.Length == 0 ? 18 : 24, 0) };
+                MaxLength = isInterval ? 9 : Math.Max(7, maximum.ToString(CultureInfo.InvariantCulture).Length),
+                Padding = new Thickness(4, 0, unit.Length == 0 ? 18 : 24, 0) };
+            AutomationProperties.SetName(field, label);
             var units = Glass.Text(unit, 10, Glass.Muted);
             units.HorizontalAlignment = HorizontalAlignment.Right;
             units.Margin = new Thickness(0, 0, 3, 0); units.IsHitTestVisible = false;
@@ -401,29 +591,33 @@ namespace GlassClicker
             };
             var saved = value;
             var range = "";
+            var asRate = false;
+            Func<decimal, string> format = number => asRate ? RepeatTiming.Store(number) : RepeatTiming.Format(number);
             Action updateRange = () =>
             {
-                range = RepeatTiming.Format(minimum) + "–" + RepeatTiming.Format(maximum) + (unit.Length == 0 ? "" : " " + unit);
+                range = format(minimum) + "–" + format(maximum) + (unit.Length == 0 ? "" : " " + unit);
                 Glass.Hint(surface, "点击输入 " + range);
+                AutomationProperties.SetHelpText(field, range);
             };
             updateRange();
-            var asRate = false;
             surface.Cursor = Cursors.IBeam;
             Func<bool, bool> confirm = explicitEnter =>
             {
                 if (!explicitEnter && field.Text == saved) return true;
                 decimal number;
                 var styles = isInterval ? NumberStyles.AllowDecimalPoint : NumberStyles.None;
-                var dot = field.Text.IndexOf('.');
-                if (!Decimal.TryParse(field.Text, styles, CultureInfo.InvariantCulture, out number) ||
-                    number < minimum || number > maximum || (dot >= 0 && field.Text.Length - dot - 1 > RepeatTiming.Precision))
+                var text = RepeatTiming.NormalizeNumber(field.Text, isInterval);
+                var dot = text.IndexOf('.');
+                var precision = asRate ? RepeatTiming.RatePrecision : RepeatTiming.Precision;
+                if (!Decimal.TryParse(text, styles, CultureInfo.InvariantCulture, out number) ||
+                    number < minimum || number > maximum || (dot >= 0 && text.Length - dot - 1 > precision))
                 {
                     ShowMessage("请输入 " + range, true);
                     if (explicitEnter) field.SelectAll();
                     else field.Text = saved;
                     return false;
                 }
-                field.Text = RepeatTiming.Format(number);
+                field.Text = format(number);
                 if (field.Text != saved)
                 {
                     saved = field.Text;
@@ -501,11 +695,13 @@ namespace GlassClicker
                     minimum = asRate ? RepeatTiming.MinimumRate : RepeatTiming.MinimumInterval;
                     maximum = asRate ? RepeatTiming.MaximumRate : RepeatTiming.MaximumInterval;
                     units.Text = unit = asRate ? "次/秒" : "ms";
+                    field.MaxLength = asRate ? 10 : 9;
+                    AutomationProperties.SetName(field, asRate ? "每秒次数" : "发送间隔");
                     field.Padding = new Thickness(4, 0, asRate ? 35 : 24, 0);
                     decimal milliseconds;
                     saved = field.Text = Decimal.TryParse(task.Interval, NumberStyles.AllowDecimalPoint,
                         CultureInfo.InvariantCulture, out milliseconds) && milliseconds > 0
-                        ? RepeatTiming.Format(asRate ? 1000m / milliseconds : milliseconds) : task.Interval;
+                        ? format(asRate ? 1000m / milliseconds : milliseconds) : task.Interval;
                     updateRange();
                 };
             }
@@ -633,7 +829,7 @@ namespace GlassClicker
             DragBy(title);
             if (!hotkey)
             {
-                var note = Glass.Text("按键盘，或在下方点击鼠标。", 11, Glass.Muted);
+                var note = Glass.Text("按键盘，或在下方点击鼠标、拨动滚轮。", 11, Glass.Muted);
                 note.Margin = new Thickness(0, 5, 0, 0);
                 grid.Children.Add(note);
             }
@@ -644,21 +840,47 @@ namespace GlassClicker
             preview = Glass.Text(hotkey ? "等待按键" : "可以在这里点击", 13, Glass.Muted, true);
             preview.TextWrapping = TextWrapping.Wrap; preview.TextAlignment = TextAlignment.Center; preview.TextTrimming = TextTrimming.CharacterEllipsis;
             surface.Child = preview; grid.Children.Add(surface);
-            if (!hotkey) surface.PreviewMouseDown += (sender, args) => {
-                int key = args.ChangedButton == MouseButton.Left ? -1 : args.ChangedButton == MouseButton.Right ? -2 : args.ChangedButton == MouseButton.Middle ? -3 : 0;
-                if (key != 0) Add(key); args.Handled = true;
-            };
-            var footer = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), new GridLength(7), new GridLength(65));
+            if (!hotkey)
+            {
+                surface.PreviewMouseDown += (sender, args) =>
+                {
+                    var key = PointerAction.Button(args.ChangedButton);
+                    if (key != 0) Add(key);
+                    args.Handled = true;
+                };
+                surface.PreviewMouseWheel += (sender, args) =>
+                {
+                    var key = PointerAction.Wheel(args.Delta);
+                    if (key != 0) Add(key);
+                    args.Handled = true;
+                };
+            }
+            var footer = TaskPanel.Columns(new GridLength(1, GridUnitType.Star), new GridLength(7), GridLength.Auto,
+                new GridLength(hotkey ? 0 : 7), GridLength.Auto);
             footer.Margin = new Thickness(0, 8, 0, 0);
-            accept = Glass.Button(hotkey ? "保留 " + currentShortcut : "完成录制", Glass.Primary, Brushes.White);
-            accept.IsEnabled = hotkey;
+            accept = Glass.Button(hotkey ? (currentShortcut == null ? "等待按键" : "保留 " + currentShortcut) :
+                "完成录制", Glass.Primary, Brushes.White);
+            accept.IsEnabled = hotkey && currentShortcut != null;
             accept.Click += (sender, args) =>
             {
                 if (hotkey) Value = currentShortcut;
                 Finish(true);
             };
             var cancel = Glass.Button("取消"); cancel.Click += (sender, args) => Finish(false);
-            Glass.On(footer, accept, 0, 0); Glass.On(footer, cancel, 0, 2); grid.Children.Add(footer);
+            Glass.On(footer, accept, 0, 0);
+            if (!hotkey)
+            {
+                var undo = Glass.Button("撤销一步");
+                undo.Click += (sender, args) =>
+                {
+                    if (steps.Count == 0) return;
+                    steps.RemoveAt(steps.Count - 1);
+                    last = watch.ElapsedMilliseconds;
+                    UpdateRecording();
+                };
+                Glass.On(footer, undo, 0, 2);
+            }
+            Glass.On(footer, cancel, 0, hotkey ? 2 : 4); grid.Children.Add(footer);
             PreviewKeyDown += RecordDown;
             PreviewKeyUp += RecordUp;
             Loaded += (sender, args) =>
@@ -763,13 +985,23 @@ namespace GlassClicker
 
         private void AddChord(int key, ModifierKeys mods)
         {
-            if (steps.Count >= 64) return;
+            if (steps.Count >= ActionSequence.MaxSteps)
+            {
+                preview.Text = "已录满 64 个动作，可撤销最后一步";
+                return;
+            }
             var now = watch.ElapsedMilliseconds;
             steps.Add(new ActionSequence.Step(steps.Count == 0 ? 0 : (int)Math.Min(60000, now - last), ActionSequence.Record(key, mods)));
             last = now;
-            Value = new ActionSequence(steps.ToArray()).Text;
-            preview.Text = String.Join("  ›  ", steps.Skip(Math.Max(0, steps.Count - 4)).Select(step => step.Chord));
-            accept.IsEnabled = true;
+            UpdateRecording();
+        }
+
+        private void UpdateRecording()
+        {
+            Value = steps.Count == 0 ? null : new ActionSequence(steps.ToArray()).Text;
+            preview.Text = steps.Count == 0 ? "可以在这里点击" :
+                String.Join("  ›  ", steps.Skip(Math.Max(0, steps.Count - 4)).Select(step => step.Chord));
+            accept.IsEnabled = steps.Count > 0;
         }
 
         private sealed class F8Capture : IDisposable
